@@ -82,6 +82,10 @@ import {
   resolveOrderAdminEmails,
   resolveResendSandboxFallbackEmail
 } from "./src/utils/securityEmailPolicy";
+import {
+  classifyExpressError,
+  sanitizePrototypePollution
+} from "./src/utils/httpErrorHelper";
 
 dotenv.config();
 
@@ -2310,6 +2314,7 @@ const OrderCheckoutSchema = z.object({
 
 async function startServer() {
   const app = express();
+  app.disable("x-powered-by");
   const PORT = Number(process.env.PORT) || 3000;
 
   // Resolve Email OTP HMAC secret once at startup (no hardcoded fallback)
@@ -2411,25 +2416,12 @@ async function startServer() {
     }) as any
   );
 
-  // 1b. Standard JSON and URL-encoded body parsers for all POST/PUT/PATCH API requests
-  app.use(
-    express.json({
-      limit: "15mb",
-      verify: (req: any, _res, buf) => {
-        const pathOnly = String(req.originalUrl || req.url || "").split("?")[0];
-        if (pathOnly === "/api/razorpay/webhook") {
-          req.rawBody = buf;
-        }
-      }
-    })
-  );
-  app.use(express.urlencoded({ extended: true, limit: "15mb" }));
-
   // =========================================================================
   // SMARTRUN DEFENSE FIREWALL & BOT DEFENSE SYSTEM
+  // (Runs BEFORE body parsers so security headers & URL shields apply to 4xx body errors too)
   // =========================================================================
 
-  // 1c. HTTP Security Hardening Headers (Defense-in-Depth)
+  // 1b. HTTP Security Hardening Headers (Defense-in-Depth)
   app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     // Do NOT set X-Frame-Options SAMEORIGIN to allow embedding in AI Studio and preview iframes
@@ -2448,11 +2440,11 @@ async function startServer() {
     next();
   });
 
-  // 1d. Bot & Automated Exploit Scanner Defense
+  // 1c. Bot & Automated Exploit Scanner Defense
   const KNOWN_MALICIOUS_BOT_REGEX =
     /sqlmap|acunetix|masscan|dirbuster|gobuster|wpscan|nmap|havij|zgrab|censys|shodan|python-requests|go-http-client|apache-httpclient|libwww-perl|petalbot|dotbot|bytespider/i;
 
-  // 1e. Attack Signature & Injection Shield
+  // 1d. Attack Signature & Injection Shield
   const PATH_TRAVERSAL_REGEX =
     /(?:\.\.[\/\\]|%2e%2e[\/\\]|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self|\.env|\.git\/|web\.config|phpmyadmin|\.aws\/|\.ssh\/)/i;
   const SQLI_REGEX =
@@ -2489,21 +2481,24 @@ async function startServer() {
     next();
   });
 
-  // 1f. Prototype Pollution Guard for incoming request bodies
-  function sanitizeObject(obj: any): void {
-    if (!obj || typeof obj !== "object") return;
-    for (const key of Object.keys(obj)) {
-      if (key === "__proto__" || key === "constructor" || key === "prototype") {
-        delete obj[key];
-      } else if (typeof obj[key] === "object") {
-        sanitizeObject(obj[key]);
+  // 1e. Standard JSON and URL-encoded body parsers for all POST/PUT/PATCH API requests
+  app.use(
+    express.json({
+      limit: "15mb",
+      verify: (req: any, _res, buf) => {
+        const pathOnly = String(req.originalUrl || req.url || "").split("?")[0];
+        if (pathOnly === "/api/razorpay/webhook") {
+          req.rawBody = buf;
+        }
       }
-    }
-  }
+    })
+  );
+  app.use(express.urlencoded({ extended: true, limit: "15mb" }));
 
+  // 1f. Stack-safe Prototype Pollution Guard for incoming request bodies
   app.use((req, res, next) => {
     if (req.body && typeof req.body === "object") {
-      sanitizeObject(req.body);
+      sanitizePrototypePollution(req.body);
     }
     next();
   });
@@ -11738,19 +11733,22 @@ Knowledge Base & Service Details:
     });
   }
 
-  // Universal Express Error Handling Middleware (Catches URIError and any uncaught errors)
+  // Universal Express Error Handling Middleware (Classifies 4xx body-parser/URI client errors vs genuine 5xx faults)
   app.use((err: any, req: any, res: any, next: any) => {
-    if (err instanceof URIError || err?.name === "URIError" || String(err?.message || "").includes("Failed to decode param")) {
-      // Cleanly return 404 without emitting to stderr so Cloud Run Error Reporting does not count this as an application error
-      return res.status(404).send("Not Found");
+    const classified = classifyExpressError(err);
+    if (classified.logAsServerError) {
+      console.error("[Server] Internal error on request:", err);
     }
-    console.error("[DevServer] Internal error on request:", err);
-    if (!res.headersSent) {
-      res.status(500).json({
-        success: false,
-        error: "Internal Server Error"
-      });
+    if (res.headersSent) {
+      return next(err);
     }
+    if (classified.isPlainText) {
+      return res.status(classified.status).send(classified.message);
+    }
+    return res.status(classified.status).json({
+      success: false,
+      error: classified.message
+    });
   });
 
   const serverInstance = app.listen(PORT, "0.0.0.0", () => {

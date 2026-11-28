@@ -123,3 +123,9 @@
   2. Raised `OTP_RESEND_COOLDOWN_SECONDS` to `60` seconds with a live countdown on the Resend button; Resend always stays on the same Firebase path (fresh reCAPTCHA slot on web, direct native `signInWithPhoneNumber` on APK) with zero provider alternation.
   3. On `auth/too-many-requests` or `auth/quota-exceeded`, both client service and `LoginPage` immediately short-circuit (zero auto-retry, zero visible reCAPTCHA escalation), display `"Too many attempts. Please wait 15-30 minutes and try again, or sign in with Google."`, and enforce a 60s Resend cooldown.
 
+## Threat 19: Malformed POST Error Amplification, Security-Header Bypass & Deep-Nesting Stack Overflow
+- **Attack Vector**: 1) Automated scanners (`TsunamiSecurityScanner`) or attackers send malformed JSON, invalid charsets, bad `Content-Encoding`, or corrupt gzip bodies to arbitrary routes, triggering `express.json()` errors that bypassed post-parser security headers (leaking `X-Powered-By: Express`) and triggered HTTP 500 error-log floods; 2) Deeply nested JSON objects (`10,000+` levels) could exhaust the Node.js call stack inside recursive prototype-pollution sanitization.
+- **Defense**:
+  1. Disabled `X-Powered-By` globally via `app.disable("x-powered-by")` and placed HTTP security hardening headers and URL/bot firewall middleware BEFORE `express.json()` and `express.urlencoded()`.
+  2. Added `classifyExpressError` (`src/utils/httpErrorHelper.ts`) so client body-parser, decompression (`Z_DATA_ERROR`), charset, size-limit, and URI errors return clean 4xx status codes (`400`/`404`/`413`/`415`) without triggering false-positive HTTP 500 server error logs.
+  3. Replaced recursive `sanitizeObject` with iterative, depth- and node-capped `sanitizePrototypePollution` (`WeakSet` cycle guard) to prevent stack-overflow DoS.
