@@ -29,9 +29,8 @@ import {
 import { Order, UserProfile } from '../types';
 import { getOrderWhatsAppUrl } from '../services/emailService';
 import { getShortOrderUuid, formatOrderDisplayId } from '../utils/cryptoHelper';
-import { deleteFirestoreOrder, clearAllUserOrders, updateOrderStatusInFirestore, saveUserProfile, getUserScopeKeyFromUser, getActiveUserScope } from '../services/supabaseService';
-import { supabase } from '../lib/supabaseClient';
-import { initiateRazorpayRefund } from '../services/razorpayService';
+import { deleteFirestoreOrder, clearAllUserOrders, saveUserProfile, getUserScopeKeyFromUser, getActiveUserScope } from '../services/supabaseService';
+import { cancelOrderWithRefund } from '../services/orderCancelService';
 import { OrderTrackingTimeline } from './OrderTrackingTimeline';
 import { downloadInvoicePDF } from '../utils/invoiceGenerator';
 import { PullToRefresh } from './PullToRefresh';
@@ -156,11 +155,15 @@ export const OrderHistoryView = ({
 
         if (riderRes.ok) {
           const rData = await riderRes.json();
-          if (isMounted && rData.success && rData.assigned && rData.rider) {
+          if (isMounted && rData.success && rData.assigned && rData.rider?.name) {
             setSelectedOrderRider(rData.rider);
           } else if (isMounted && selectedOrder) {
             const raw = selectedOrder.delivery?.delivery_partner || selectedOrder.deliveryPartner;
-            if (raw && raw.name) setSelectedOrderRider(raw);
+            if (raw && typeof raw.name === 'string' && raw.name.trim()) {
+              setSelectedOrderRider(raw);
+            } else {
+              setSelectedOrderRider(null);
+            }
           }
         }
 
@@ -174,7 +177,11 @@ export const OrderHistoryView = ({
       } catch {
         if (isMounted && selectedOrder) {
           const raw = selectedOrder.delivery?.delivery_partner || selectedOrder.deliveryPartner;
-          if (raw && raw.name) setSelectedOrderRider(raw);
+          if (raw && typeof raw.name === 'string' && raw.name.trim()) {
+            setSelectedOrderRider(raw);
+          } else {
+            setSelectedOrderRider(null);
+          }
         }
       }
     };
@@ -407,97 +414,21 @@ export const OrderHistoryView = ({
           ? otherCancelReason.trim()
           : cancelReason || 'Customer requested 2-minute cancellation';
 
-      // 1. Authoritative cancellation via secure database function
-      const { data, error } = await supabase.rpc('customer_cancel_order', {
-        p_order_id: order.id,
-        p_reason: finalReason
+      const cancelResult = await cancelOrderWithRefund(order, finalReason, {
+        displayOrderNumber: getOrderDisplayNumber(order)
       });
 
-      if (error) {
-        showToast(error.message || 'Failed to cancel order. Please try again.', 'error');
+      if (!cancelResult.cancelled) {
+        showToast(cancelResult.message, 'error', 6000);
         setOrderToCancel(null);
         return;
       }
 
-      if (!data || data.success === false) {
-        const failureReason = data?.error || 'This order can no longer be cancelled as per policy.';
-        showToast(failureReason, 'error', 6000);
-        setOrderToCancel(null);
-        return;
-      }
-
-      // Sync local status store
-      await updateOrderStatusInFirestore(order.id, 'cancelled', finalReason);
-
-      // 2. Decide refund using authoritative response data
-      const returnedMethod = String(data?.payment_method || order.paymentMethod || '').toLowerCase();
-      const returnedStatus = String(data?.payment_status || order.paymentStatus || '').toLowerCase();
-      const isPaid = (returnedMethod !== 'cod' && returnedMethod !== '') || returnedStatus === 'paid';
-      const refundAmount =
-        typeof data?.total_amount === 'number' && data.total_amount > 0
-          ? data.total_amount
-          : (order.totalAmount ?? order.total ?? (order as any).finalAmount ?? 0);
-      const razorpayPaymentId =
-        data?.razorpay_payment_id ||
-        (order as any).razorpay_payment_id ||
-        order.paymentId ||
-        order.razorpayPaymentId ||
-        (order as any).payment_id ||
-        '';
-      const razorpayOrderId =
-        data?.razorpay_order_id ||
-        order.razorpayOrderId ||
-        (order as any).razorpay_order_id ||
-        '';
-
-      if (isPaid && refundAmount > 0) {
-        if (razorpayPaymentId || razorpayOrderId) {
-          try {
-            const refundRes = await initiateRazorpayRefund(
-              razorpayPaymentId || '',
-              refundAmount,
-              razorpayOrderId || order.id,
-              finalReason
-            );
-            showToast(
-              `Order #${getOrderDisplayNumber(order)} cancelled. 100% refund of ₹${refundAmount.toLocaleString('en-IN')} initiated directly via Razorpay back to your account! (Ref: ${refundRes.refundId || 'Processed'})`,
-              'success',
-              6000
-            );
-          } catch (refundErr: any) {
-            console.warn('Razorpay direct refund dispatch error:', refundErr);
-            try {
-              await supabase.rpc('mark_refund_manual_processing', {
-                p_order_id: order.id,
-                p_error: refundErr?.message || 'Automatic refund failed'
-              });
-            } catch (flagErr) {
-              console.warn('Failed to record refund failure flag:', flagErr);
-            }
-            showToast(
-              'Order cancelled, but the refund could not be processed automatically -- our team will process it manually within 24 hours',
-              'error',
-              7000
-            );
-          }
-        } else {
-          try {
-            await supabase.rpc('mark_refund_manual_processing', {
-              p_order_id: order.id,
-              p_error: 'No razorpay_payment_id recorded for this order'
-            });
-          } catch (flagErr) {
-            console.warn('Failed to record missing payment id flag:', flagErr);
-          }
-          showToast(
-            'Order cancelled, but the refund could not be processed automatically -- our team will process it manually within 24 hours',
-            'error',
-            7000
-          );
-        }
-      } else {
-        showToast(`Order #${getOrderDisplayNumber(order)} cancelled successfully. ₹0 charged (COD).`, 'info');
-      }
+      showToast(
+        cancelResult.message,
+        cancelResult.toastType,
+        cancelResult.refundStatus === 'manual_processing' ? 7000 : cancelResult.refundStatus === 'initiated' ? 6000 : 4000
+      );
 
       setOrderToCancel(null);
       if (onRefresh) {
@@ -757,20 +688,14 @@ export const OrderHistoryView = ({
       : 'Arriving momentarily';
 
     const rawPartner = selectedOrder.delivery?.delivery_partner || selectedOrder.deliveryPartner;
-    const partner = rawPartner && rawPartner.name && !rawPartner.name.toLowerCase().includes('bikash') ? rawPartner : undefined;
+    const partner =
+      rawPartner && typeof rawPartner.name === 'string' && rawPartner.name.trim() && !rawPartner.name.toLowerCase().includes('bikash')
+        ? rawPartner
+        : undefined;
     const activeRider =
-      selectedOrderRider ||
+      (selectedOrderRider && typeof selectedOrderRider.name === 'string' && selectedOrderRider.name.trim() ? selectedOrderRider : null) ||
       partner ||
-      ((selectedOrder as any)?.assignedTo
-        ? {
-            name: (selectedOrder as any).assignedTo,
-            rating: 4.9,
-            vehicleType: (selectedOrder as any).vehicleType || (selectedOrder as any).vehicle_type || 'Express Delivery Bike',
-            vehicleNumber: (selectedOrder as any).vehicleNumber || (selectedOrder as any).vehicle_number || (selectedOrder as any).vehicle_no,
-            avatarUrl: (selectedOrder as any).avatarUrl || (selectedOrder as any).avatar_url || null,
-            phone: '+91 87774 00280'
-          }
-        : null);
+      null;
 
     // Items and Financial Calculations
     const itemsSubtotal = selectedOrder.subtotal || selectedOrder.itemTotal || selectedOrder.items.reduce((sum, item) => {

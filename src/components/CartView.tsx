@@ -798,6 +798,7 @@ export const CartView = ({
       try {
         const paymentRes = await launchRazorpayCheckout({
           amount: finalTotalAmount,
+          items: orderItems,
           customerName: recipientName,
           customerPhone: resolvedPhone.replace(/[^0-9]/g, '').slice(-10),
           customerEmail: recipientEmail,

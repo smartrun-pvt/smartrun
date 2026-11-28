@@ -153,4 +153,13 @@
   2. `src/utils/supabaseRuntimeStore.ts` strictly gates all Supabase queries behind `hasServiceRoleKey()` (falling back safely to in-memory maps in local dev without service-role credentials) and clamps rider ratings to `[0, 5]`.
   3. `importLegacyRuntimeFilesOnce()` is single-flight idempotent, uses chunked upserts with `ignoreDuplicates: true` so stale disk files never overwrite newer Supabase rows, and catches DB rejections into `report.errors` so startup never crashes.
 
+## Threat 23: Delivery Partner PII Over-Fetching, Client Stock Overselling & Split Cancel/Refund Paths
+- **Attack Vector**: 1) Querying `delivery_partners` with `select('*').limit(50)` exposed sensitive partner columns (`email`, `current_lat`, `current_lng`, `status`) or failed under hardened customer-scoped RLS; 2) Calling `decrement_stock` from the client after saving an order allowed overselling whenever the browser/app closed mid-checkout; 3) Duplicated cancel + refund logic across `LiveOrderPage`, `OrderHistoryView`, and `supabaseService` risked inconsistent `mark_refund_manual_processing` fallbacks, double RPC calls, and missing audit trails for refund start/failure; 4) Hardcoded sample rider values misled customers when no real delivery partner was assigned.
+- **Defense**:
+  1. `src/utils/deliveryPartnerPolicy.ts` locks client `delivery_partners` queries to `id, name, full_name, phone, phone_number, vehicle_number, vehicle_type, rating, avatar_url` for only the customer's own assigned partner IDs; removed the `.limit(50)` prefetch, and live rider GPS comes exclusively from `GET /api/orders/:orderId/rider-location`.
+  2. Removed the client `decrement_stock` RPC; `src/utils/serverStockHelper.ts` verifies live inventory before Razorpay order creation (`POST /api/razorpay/create-order`) and before inserting an order (`POST /api/order`), then decrements stock server-side with the service-role client using `(order_id, product_id)` idempotency and full rollback (restoring stock and deleting partial `order_items`/`orders` rows) on concurrent stock exhaustion.
+  3. Unified customer cancellation + Razorpay refund + `mark_refund_manual_processing` fallback into `src/services/orderCancelService.ts` and added `writeAuditLog` coverage in `POST /api/razorpay/refund` for refund start (`payment.refund_start`), success, and all failure paths.
+  4. Removed all hardcoded sample rider defaults (`WB 02 AR 4491`, `Debabrata Das`, `4.9`, `168`) from server and client; `RiderDetailsCard` returns `null` when no partner is assigned.
+
+
 

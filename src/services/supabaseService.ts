@@ -17,6 +17,12 @@ import {
   SESSION_EXPIRED_EVENT,
   shouldRedirectToLoginOnRefreshFailure
 } from '../utils/phoneSessionSecurity';
+import { DELIVERY_PARTNER_PUBLIC_COLUMNS } from '../utils/deliveryPartnerPolicy';
+import {
+  cancelOrderWithRefund,
+  registerLocalOrderCancelSync,
+  type CustomerCancelOrderRpcResult
+} from './orderCancelService';
 
 // Offline Sync Queue Types & Constants
 export interface PendingSyncItem {
@@ -2441,7 +2447,8 @@ export function normalizeDeliveryPartner(raw: any): DeliveryPartner | undefined 
   const phone = raw.phone || raw.phone_number || raw.mobile_number || raw.mobile || '';
   const vehicleNumber = raw.vehicle_number || raw.vehicleNumber || raw.vehicle_no || raw.vehiclenumber || undefined;
   const vehicleType = raw.vehicle_type || raw.vehicleType || undefined;
-  const rating = typeof raw.rating === 'number' ? raw.rating : raw.rating ? Number(raw.rating) : 4.8;
+  const rawRating = typeof raw.rating === 'number' ? raw.rating : raw.rating != null && raw.rating !== '' ? Number(raw.rating) : NaN;
+  const rating = Number.isFinite(rawRating) && rawRating > 0 ? rawRating : undefined;
   const currentHub = raw.current_hub || raw.currentHub || raw.hub_name || undefined;
   const avatarUrl = raw.avatar_url || raw.avatarUrl || undefined;
 
@@ -2553,7 +2560,7 @@ export async function fetchUserOrders(): Promise<Order[]> {
           try {
             const { data: partnerRows } = await supabase
               .from('delivery_partners')
-              .select('*')
+              .select(DELIVERY_PARTNER_PUBLIC_COLUMNS)
               .in('id', Array.from(partnerIds));
             if (Array.isArray(partnerRows)) {
               partnerRows.forEach((p) => {
@@ -2563,21 +2570,6 @@ export async function fetchUserOrders(): Promise<Order[]> {
           } catch (pErr) {
             console.debug('delivery_partners table lookup notice:', pErr);
           }
-        }
-
-        // Also prefetch active delivery partners if not fully mapped
-        try {
-          const { data: allPartners } = await supabase
-            .from('delivery_partners')
-            .select('*')
-            .limit(50);
-          if (Array.isArray(allPartners)) {
-            allPartners.forEach((p) => {
-              if (p.id) partnersMap.set(String(p.id), p);
-            });
-          }
-        } catch (allPErr) {
-          console.debug('delivery_partners general lookup notice:', allPErr);
         }
 
         try {
@@ -2995,6 +2987,51 @@ export async function createFirestoreOrder(order: Order): Promise<Order> {
     unmarkOrderAsDeleted(order.id);
   }
 
+  // 1. Submit through the Idempotent & Validated Server Pipeline (verifies pricing, writes order + items, and decrements stock server-side)
+  let serverPersistedOrder = false;
+  try {
+    const idempotencyKey = `idemp_${order.id}_${order.totalAmount}`;
+    const orderHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Idempotency-Key': idempotencyKey
+    };
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      if (accessToken) {
+        orderHeaders['Authorization'] = `Bearer ${accessToken}`;
+      }
+    } catch {
+      // Proceed without auth header if session lookup fails
+    }
+
+    const apiRes = await fetch(`${API_BASE_URL}/api/order`, {
+      method: 'POST',
+      headers: orderHeaders,
+      body: JSON.stringify({
+        ...order,
+        userId,
+        user_id: userId,
+        idempotencyKey
+      })
+    });
+    const data = await apiRes.json().catch(() => ({}));
+    if (apiRes.ok && data?.success) {
+      serverPersistedOrder = true;
+    } else if (apiRes.status === 409 || data?.code === 'INSUFFICIENT_STOCK') {
+      throw new Error(data?.message || 'One or more items in your cart are out of stock.');
+    }
+  } catch (apiErr: any) {
+    if (
+      apiErr?.message &&
+      (apiErr.message.toLowerCase().includes('stock') ||
+        apiErr.message.toLowerCase().includes('conflict'))
+    ) {
+      throw apiErr;
+    }
+    console.warn('Backend /api/order pipeline notice (direct client sync active):', apiErr);
+  }
+
   if (scope) {
     activeUserScope = scope;
     const currentOrders = getStoredOrders(scope);
@@ -3011,32 +3048,6 @@ export async function createFirestoreOrder(order: Order): Promise<Order> {
 
   // Sound chime alert
   soundService.playNewOrderChime();
-
-  // 1. Submit through the Idempotent & Validated Server Pipeline
-  try {
-    const idempotencyKey = `idemp_${order.id}_${order.totalAmount}`;
-    const apiRes = await fetch(`${API_BASE_URL}/api/order`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Idempotency-Key': idempotencyKey
-      },
-      body: JSON.stringify({
-        ...order,
-        userId,
-        user_id: userId,
-        idempotencyKey
-      })
-    });
-    if (apiRes.ok) {
-      const data = await apiRes.json();
-      if (data?.order) {
-        // Backend pipeline validated and confirmed order
-      }
-    }
-  } catch (apiErr) {
-    console.warn('Backend /api/order pipeline notice (direct client sync active):', apiErr);
-  }
 
   // 2. Prepare comprehensive item representations with color & variant details
   const formattedItemsForDb = (Array.isArray(order.items) ? order.items : []).map((item) => {
@@ -3106,19 +3117,20 @@ export async function createFirestoreOrder(order: Order): Promise<Order> {
 
   let insertedOrder: any = null;
 
-  // Step 1: Resilient insert into `orders` table using adaptive schema matching
-  const { data: orderData, error: orderInsertError } = await adaptiveInsert('orders', orderRowPayload);
+  // Step 1 & 2: Only run direct client insert fallback if the server pipeline did not already persist orders + order_items
+  if (!serverPersistedOrder) {
+    const { data: orderData, error: orderInsertError } = await adaptiveInsert('orders', orderRowPayload);
 
-  if (orderInsertError) {
-    console.warn('Adaptive orders insert returned error, saving locally:', orderInsertError.message);
-  } else {
-    insertedOrder = orderData;
+    if (orderInsertError) {
+      console.warn('Adaptive orders insert returned error, saving locally:', orderInsertError.message);
+    } else {
+      insertedOrder = orderData;
+    }
   }
 
   const savedOrderId = insertedOrder?.id || orderDbId;
 
-  // Step 2: Insert one row into `order_items` for EACH item in cart
-  if (Array.isArray(order.items) && order.items.length > 0) {
+  if (!serverPersistedOrder && Array.isArray(order.items) && order.items.length > 0) {
     const orderItemsPayload = order.items.map((item) => {
       const color = item.selectedColor || item.product?.selectedColor || undefined;
       const baseName = item.product?.name || 'Item';
@@ -3169,24 +3181,7 @@ export async function createFirestoreOrder(order: Order): Promise<Order> {
   } catch (deliveryInitErr) {
     console.debug('Deliveries table auto-init notice:', deliveryInitErr);
   }
-
-  // Secure concurrent stock decrement via PostgreSQL function (fixes N+1 sequential loop)
-  if (Array.isArray(order.items) && order.items.length > 0) {
-    const validItems = order.items.filter((item) => item?.product?.id);
-    await Promise.allSettled(
-      validItems.map(async (item) => {
-        try {
-          await supabase.rpc('decrement_stock', {
-            p_product_id: String(item.product.id),
-            p_quantity: item.quantity || 1,
-            p_order_id: String(savedOrderId)
-          });
-        } catch (stockErr) {
-          console.warn(`Stock decrement note for ${item.product.id}:`, stockErr);
-        }
-      })
-    );
-  }
+  // Stock decrement is performed authoritatively on the server inside POST /api/order (service-role client).
 
   const finalSavedOrder: Order = {
     ...order,
@@ -3212,57 +3207,56 @@ export async function createFirestoreOrder(order: Order): Promise<Order> {
   return order;
 }
 
-export interface CustomerCancelOrderResponse {
-  success: boolean;
-  error?: string;
-  payment_method?: string;
-  payment_status?: string;
-  razorpay_payment_id?: string;
-  total_amount?: number;
+export type CustomerCancelOrderResponse = CustomerCancelOrderRpcResult;
+
+function syncCancelledOrderInLocalCache(orderId: string, reason: string): void {
+  if (!activeUserScope) return;
+  const currentOrders = getStoredOrders(activeUserScope);
+  const updatedOrders = currentOrders.map((o) => {
+    if (o.id === orderId) {
+      return {
+        ...o,
+        status: 'cancelled' as OrderStatus,
+        cancelled_at: new Date().toISOString(),
+        cancel_reason: reason
+      };
+    }
+    return o;
+  });
+  safeSetItem(`giriraj_orders_${activeUserScope}`, JSON.stringify(updatedOrders));
+  notifyOrderListeners(updatedOrders);
 }
 
+registerLocalOrderCancelSync(syncCancelledOrderInLocalCache);
+
 /**
- * Executes authoritative customer order cancellation through secure database RPC
+ * Executes authoritative customer order cancellation + refund handling through
+ * the single shared helper (`orderCancelService.ts`).
  */
 export async function customerCancelOrderRpc(
   orderId: string,
   reason: string = 'Customer requested cancellation'
 ): Promise<{ data: CustomerCancelOrderResponse | null; error: any }> {
-  try {
-    const { data, error } = await supabase.rpc('customer_cancel_order', {
-      p_order_id: orderId,
-      p_reason: reason
-    });
-
-    if (!error && data && data.success) {
-      if (activeUserScope) {
-        const currentOrders = getStoredOrders(activeUserScope);
-        const updatedOrders = currentOrders.map((o) => {
-          if (o.id === orderId) {
-            return {
-              ...o,
-              status: 'cancelled' as OrderStatus,
-              cancelled_at: new Date().toISOString(),
-              cancel_reason: reason
-            };
-          }
-          return o;
-        });
-        safeSetItem(`giriraj_orders_${activeUserScope}`, JSON.stringify(updatedOrders));
-        notifyOrderListeners(updatedOrders);
-      }
-    }
-
-    return { data: data as CustomerCancelOrderResponse | null, error };
-  } catch (err: any) {
-    return { data: null, error: err };
+  const existingOrder = activeUserScope
+    ? getStoredOrders(activeUserScope).find((o) => o.id === orderId)
+    : undefined;
+  const result = await cancelOrderWithRefund(existingOrder || { id: orderId }, reason);
+  if (result.cancelled) {
+    return {
+      data: result.rpcData || { success: true },
+      error: null
+    };
   }
+  return {
+    data: result.rpcData || { success: false, error: result.error || result.message },
+    error: result.error ? new Error(result.error) : null
+  };
 }
 
 /**
  * Updates order status in Supabase.
- * NOTE: When cancelling, STOP calling supabase.from('orders').update({status:'cancelled'})
- * directly; instead calls customer_cancel_order RPC.
+ * NOTE: When cancelling, delegates strictly to the shared `cancelOrderWithRefund` helper
+ * (which calls `customer_cancel_order` RPC + refund + `mark_refund_manual_processing`).
  */
 export async function updateOrderStatusInFirestore(
   orderId: string,
@@ -3270,67 +3264,11 @@ export async function updateOrderStatusInFirestore(
   reason: string = 'Customer requested cancellation'
 ): Promise<boolean> {
   if (newStatus === 'cancelled') {
-    try {
-      const { data, error } = await supabase.rpc('customer_cancel_order', {
-        p_order_id: orderId,
-        p_reason: reason
-      });
-
-      if (error || (data && !data.success)) {
-        console.warn('Supabase customer_cancel_order notice:', error?.message || data?.error);
-        // Fallback: update status directly in orders table
-        try {
-          await supabase
-            .from('orders')
-            .update({
-              status: 'cancelled',
-              cancel_reason: reason,
-              cancelled_at: new Date().toISOString()
-            })
-            .eq('id', orderId);
-        } catch (fbErr) {
-          console.warn('Direct order update notice:', fbErr);
-        }
-      }
-
-      if (activeUserScope) {
-        const currentOrders = getStoredOrders(activeUserScope);
-        const updatedOrders = currentOrders.map((o) => {
-          if (o.id === orderId) {
-            return {
-              ...o,
-              status: 'cancelled' as OrderStatus,
-              cancelled_at: new Date().toISOString(),
-              cancel_reason: reason
-            };
-          }
-          return o;
-        });
-
-        safeSetItem(`giriraj_orders_${activeUserScope}`, JSON.stringify(updatedOrders));
-        notifyOrderListeners(updatedOrders);
-      }
-      return true;
-    } catch (error) {
-      console.warn('Supabase customer_cancel_order exception:', error);
-      if (activeUserScope) {
-        const currentOrders = getStoredOrders(activeUserScope);
-        const updatedOrders = currentOrders.map((o) => {
-          if (o.id === orderId) {
-            return {
-              ...o,
-              status: 'cancelled' as OrderStatus,
-              cancelled_at: new Date().toISOString(),
-              cancel_reason: reason
-            };
-          }
-          return o;
-        });
-        safeSetItem(`giriraj_orders_${activeUserScope}`, JSON.stringify(updatedOrders));
-        notifyOrderListeners(updatedOrders);
-      }
-      return true;
-    }
+    const existingOrder = activeUserScope
+      ? getStoredOrders(activeUserScope).find((o) => o.id === orderId)
+      : undefined;
+    const result = await cancelOrderWithRefund(existingOrder || { id: orderId }, reason);
+    return result.cancelled;
   }
 
   if (activeUserScope) {

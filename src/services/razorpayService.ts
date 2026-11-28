@@ -7,6 +7,23 @@
 
 import { generateSecureToken } from '../utils/cryptoHelper';
 import { API_BASE_URL } from '../lib/apiBase';
+import { supabase } from '../lib/supabaseClient';
+
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json'
+  };
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+  } catch {
+    // Proceed without Authorization header if session lookup fails
+  }
+  return headers;
+}
 
 export interface RazorpayPaymentResponse {
   razorpay_payment_id: string;
@@ -126,19 +143,25 @@ export async function getRazorpayConfig(): Promise<RazorpayConfigResponse> {
 export async function createRazorpayOrder(
   amount: number,
   receipt?: string,
-  notes?: Record<string, string>
+  notes?: Record<string, string>,
+  items?: Array<{ quantity: number; selectedColor?: string; product: Record<string, any> }>
 ): Promise<RazorpayCreateOrderResponse> {
+  const headers = await getAuthHeaders();
   const res = await fetch(`${API_BASE_URL}/api/razorpay/create-order`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ amount, receipt, notes })
+    headers,
+    body: JSON.stringify({ amount, receipt, notes, items })
   });
 
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.message || 'Failed to initiate Razorpay order on server.');
+    const err = new Error(errorData.message || 'Failed to initiate Razorpay order on server.') as Error & {
+      code?: string;
+      status?: number;
+    };
+    err.code = errorData.code;
+    err.status = res.status;
+    throw err;
   }
 
   return await res.json();
@@ -185,11 +208,10 @@ export async function initiateRazorpayRefund(
   orderId?: string,
   reason?: string
 ): Promise<RazorpayRefundResponse> {
+  const headers = await getAuthHeaders();
   const res = await fetch(`${API_BASE_URL}/api/razorpay/refund`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
-    },
+    headers,
     body: JSON.stringify({ paymentId, amount, orderId, reason })
   });
 
@@ -213,6 +235,7 @@ function escapeHtml(str: string): string {
 export interface LaunchRazorpayCheckoutParams {
   amount: number;
   orderId?: string;
+  items?: Array<{ quantity: number; selectedColor?: string; product: Record<string, any> }>;
   customerName: string;
   customerPhone: string;
   customerEmail?: string;
@@ -241,6 +264,7 @@ export async function launchRazorpayCheckout(
 ): Promise<RazorpayCheckoutResult> {
   const {
     amount,
+    items,
     customerName,
     customerPhone,
     customerEmail,
@@ -253,14 +277,24 @@ export async function launchRazorpayCheckout(
   // 1. Try loading Razorpay script in background
   await loadRazorpayScript().catch(() => false);
 
-  // 2. Attempt to create server-side order with fallback
+  // 2. Attempt to create server-side order with pre-payment stock & pricing validation
   let serverOrder: RazorpayCreateOrderResponse | null = null;
   try {
-    serverOrder = await createRazorpayOrder(amount, `rcpt_${Date.now()}`, {
-      customerName,
-      customerPhone: customerPhone.replace(/\D/g, '')
-    });
+    serverOrder = await createRazorpayOrder(
+      amount,
+      `rcpt_${Date.now()}`,
+      {
+        customerName,
+        customerPhone: customerPhone.replace(/\D/g, '')
+      },
+      items
+    );
   } catch (orderErr: any) {
+    // Never open Razorpay checkout if server rejected due to insufficient stock
+    if (orderErr?.code === 'INSUFFICIENT_STOCK' || orderErr?.status === 409) {
+      if (onFailure) onFailure(orderErr);
+      throw orderErr;
+    }
     console.warn(
       '[Razorpay] Server order endpoint returned error or is unavailable (e.g. static host):',
       orderErr?.message || orderErr

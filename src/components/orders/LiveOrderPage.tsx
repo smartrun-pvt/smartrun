@@ -22,10 +22,9 @@ import {
 import { Order, UserProfile } from '../../types';
 import { KOLKATA_AREAS } from '../../data/kolkataAreas';
 import { LiveOrderRealMap } from './LiveOrderRealMap';
-import { supabase } from '../../lib/supabaseClient';
-import { updateOrderStatusInFirestore, saveUserProfile } from '../../services/supabaseService';
+import { saveUserProfile } from '../../services/supabaseService';
 import { getShortOrderUuid } from '../../utils/cryptoHelper';
-import { initiateRazorpayRefund } from '../../services/razorpayService';
+import { cancelOrderWithRefund } from '../../services/orderCancelService';
 import { showToast } from '../../utils/toast';
 import { apiUrl } from '../../lib/apiBase';
 import { sendOrderDeliveredEmail } from '../../services/emailService';
@@ -272,52 +271,14 @@ export const LiveOrderPage = ({
     );
   }, [order]);
 
-  // Extract initial rider GPS coordinates from backend order payload if present
-  const initialRiderLocation = useMemo(() => {
-    if (!order) return null;
-    if (order.riderLocation && typeof order.riderLocation.lat === 'number') {
-      return order.riderLocation;
-    }
-    const anyOrder = order as any;
-    if (anyOrder.rider_location && typeof anyOrder.rider_location.lat === 'number') {
-      return anyOrder.rider_location;
-    }
-    if (anyOrder.delivery?.rider_location && typeof anyOrder.delivery.rider_location.lat === 'number') {
-      return anyOrder.delivery.rider_location;
-    }
-    if (anyOrder.delivery?.current_location && typeof anyOrder.delivery.current_location.lat === 'number') {
-      return anyOrder.delivery.current_location;
-    }
-    if (anyOrder.deliveryPartner?.current_location && typeof anyOrder.deliveryPartner.current_location.lat === 'number') {
-      return anyOrder.deliveryPartner.current_location;
-    }
-    if (typeof anyOrder.deliveryPartner?.lat === 'number' && typeof anyOrder.deliveryPartner?.lng === 'number') {
-      return { lat: anyOrder.deliveryPartner.lat, lng: anyOrder.deliveryPartner.lng };
-    }
-    // If order status is near_destination without hardware GPS, place rider ~350m from house along approach path
-    if (order.status === 'near_destination' && mapDestination?.lat && WAREHOUSE_LOCATION?.lat) {
-      return {
-        lat: Number((mapDestination.lat - (mapDestination.lat - WAREHOUSE_LOCATION.lat) * 0.08).toFixed(6)),
-        lng: Number((mapDestination.lng - (mapDestination.lng - WAREHOUSE_LOCATION.lng) * 0.08).toFixed(6))
-      };
-    }
-    // If order status is out_for_delivery, place rider along route
-    if (order.status === 'out_for_delivery' && mapDestination?.lat && WAREHOUSE_LOCATION?.lat) {
-      return {
-        lat: Number((WAREHOUSE_LOCATION.lat + (mapDestination.lat - WAREHOUSE_LOCATION.lat) * 0.6).toFixed(6)),
-        lng: Number((WAREHOUSE_LOCATION.lng + (mapDestination.lng - WAREHOUSE_LOCATION.lng) * 0.6).toFixed(6))
-      };
-    }
-    return null;
-  }, [order, mapDestination]);
-
+  // Live rider GPS coordinates come strictly from GET /api/orders/:orderId/rider-location
   const [liveRiderLocation, setLiveRiderLocation] = useState<{
     lat: number;
     lng: number;
     heading?: number;
     speed?: number;
     updatedAt?: string;
-  } | null>(initialRiderLocation);
+  } | null>(null);
 
   // Rider & Reviews State from Backend
   const [backendRider, setBackendRider] = useState<any | null>(null);
@@ -343,13 +304,6 @@ export const LiveOrderPage = ({
     const timer = setInterval(() => setCurrentTime(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-
-  // Synchronize when initial order data updates
-  useEffect(() => {
-    if (initialRiderLocation) {
-      setLiveRiderLocation(initialRiderLocation);
-    }
-  }, [initialRiderLocation]);
 
   // 2-Minute Cancellation Policy Checker
   const cancellationState = useMemo(() => {
@@ -407,100 +361,18 @@ export const LiveOrderPage = ({
           ? otherCancelReason.trim()
           : cancelReason || 'Customer requested 2-minute cancellation';
 
-      // 1. Authoritative cancellation via secure database function
-      const { data, error } = await supabase.rpc('customer_cancel_order', {
-        p_order_id: order.id,
-        p_reason: finalReason
-      });
-
-      if (error) {
-        showToast(error.message || 'Could not cancel order. Please try again.', 'error');
+      const cancelResult = await cancelOrderWithRefund(order, finalReason);
+      if (!cancelResult.cancelled) {
+        showToast(cancelResult.message, 'error', 6000);
         setShowCancelModal(false);
         return;
       }
 
-      if (!data || data.success === false) {
-        const failureReason = data?.error || 'This order can no longer be cancelled as per policy.';
-        showToast(failureReason, 'error', 6000);
-        setShowCancelModal(false);
-        return;
-      }
-
-      // Sync local order status cache and notify listeners
-      await updateOrderStatusInFirestore(order.id, 'cancelled', finalReason);
-
-      // 2. Decide refund using authoritative response data
-      const returnedMethod = String(data?.payment_method || order.paymentMethod || '').toLowerCase();
-      const returnedStatus = String(data?.payment_status || order.paymentStatus || '').toLowerCase();
-      const isPaid = (returnedMethod !== 'cod' && returnedMethod !== '') || returnedStatus === 'paid';
-      const refundAmount =
-        typeof data?.total_amount === 'number' && data.total_amount > 0
-          ? data.total_amount
-          : (order.totalAmount ?? order.total ?? (order as any).finalAmount ?? 0);
-      const razorpayPaymentId =
-        data?.razorpay_payment_id ||
-        (order as any).razorpay_payment_id ||
-        order.paymentId ||
-        order.razorpayPaymentId ||
-        (order as any).payment_id ||
-        '';
-      const razorpayOrderId =
-        data?.razorpay_order_id ||
-        order.razorpayOrderId ||
-        (order as any).razorpay_order_id ||
-        '';
-
-      if (isPaid && refundAmount > 0) {
-        if (razorpayPaymentId || razorpayOrderId) {
-          try {
-            const refundRes = await initiateRazorpayRefund(
-              razorpayPaymentId || '',
-              refundAmount,
-              razorpayOrderId || order.id,
-              finalReason
-            );
-            showToast(
-              `Order cancelled. 100% refund of ₹${refundAmount.toLocaleString('en-IN')} initiated directly via Razorpay back to your source account! (Ref: ${refundRes.refundId || 'Processed'})`,
-              'success',
-              6000
-            );
-          } catch (err: any) {
-            console.warn('Razorpay refund error:', err);
-            // Flag this state on order for support follow-up
-            try {
-              await supabase.rpc('mark_refund_manual_processing', {
-                p_order_id: order.id,
-                p_error: err?.message || 'Automatic refund failed'
-              });
-            } catch (auditErr) {
-              console.warn('Failed to record refund failure flag:', auditErr);
-            }
-            showToast(
-              'Order cancelled, but the refund could not be processed automatically -- our team will process it manually within 24 hours',
-              'error',
-              7000
-            );
-          }
-        } else {
-          // No valid payment id found
-          try {
-            await supabase.rpc('mark_refund_manual_processing', {
-              p_order_id: order.id,
-              p_error: 'No payment identifier recorded for this order'
-            });
-          } catch (auditErr) {
-            console.warn('Failed to record missing payment id flag:', auditErr);
-          }
-          showToast(
-            'Order cancelled, but the refund could not be processed automatically -- our team will process it manually within 24 hours',
-            'error',
-            7000
-          );
-        }
-      } else {
-        showToast('Order cancelled successfully. ₹0 charged (COD).', 'info');
-      }
-
+      showToast(
+        cancelResult.message,
+        cancelResult.toastType,
+        cancelResult.refundStatus === 'manual_processing' ? 7000 : cancelResult.refundStatus === 'initiated' ? 6000 : 4000
+      );
       setShowCancelModal(false);
       navigate('/orders');
     } catch (err: any) {
@@ -511,8 +383,9 @@ export const LiveOrderPage = ({
     }
   };
 
-  // Real-time backend GPS fetching: polls the backend endpoint for live coordinates
+  // Real-time backend GPS fetching: polls GET /api/orders/:orderId/rider-location exclusively
   useEffect(() => {
+    setLiveRiderLocation(null);
     if (!order?.id) return;
     const isFinished = order.status === 'delivered' || order.status === 'cancelled' || order.status === 'failed';
     if (isFinished) return;
@@ -520,7 +393,7 @@ export const LiveOrderPage = ({
     let isMounted = true;
     const fetchBackendRiderLocation = async () => {
       try {
-        const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/rider-location`);
+        const res = await fetch(apiUrl(`/api/orders/${encodeURIComponent(order.id)}/rider-location`));
         if (!res.ok) return;
         const data = await res.json();
         if (isMounted && data && data.success && data.location && typeof data.location.lat === 'number') {
@@ -543,25 +416,32 @@ export const LiveOrderPage = ({
 
   // Fetch assigned rider details from backend (/api/orders/:id/rider)
   useEffect(() => {
-    if (!order?.id) return;
+    if (!order?.id) {
+      setBackendRider(null);
+      return;
+    }
     let isMounted = true;
     const fetchBackendRider = async () => {
       try {
         const res = await fetch(apiUrl(`/api/orders/${encodeURIComponent(order.id)}/rider`));
         if (!res.ok) return;
         const data = await res.json();
-        if (isMounted && data.success && data.assigned && data.rider) {
+        if (isMounted && data.success && data.assigned && data.rider?.name) {
           setBackendRider(data.rider);
         } else if (isMounted && !data.assigned) {
           const localPartner = (order as any)?.delivery?.delivery_partner || (order as any)?.deliveryPartner;
-          if (localPartner && localPartner.name) {
+          if (localPartner && typeof localPartner.name === 'string' && localPartner.name.trim()) {
             setBackendRider(localPartner);
+          } else {
+            setBackendRider(null);
           }
         }
       } catch {
         const localPartner = (order as any)?.delivery?.delivery_partner || (order as any)?.deliveryPartner;
-        if (isMounted && localPartner && localPartner.name) {
+        if (isMounted && localPartner && typeof localPartner.name === 'string' && localPartner.name.trim()) {
           setBackendRider(localPartner);
+        } else if (isMounted) {
+          setBackendRider(null);
         }
       }
     };
@@ -602,24 +482,17 @@ export const LiveOrderPage = ({
     };
   }, [order?.id]);
 
-  // Authoritative Assigned Delivery Partner
+  // Authoritative Assigned Delivery Partner (hidden completely when no real partner is assigned)
   const assignedRider = useMemo(() => {
-    if (backendRider && backendRider.name) return backendRider;
+    if (backendRider && typeof backendRider.name === 'string' && backendRider.name.trim()) {
+      return backendRider;
+    }
     const localPartner = (order as any)?.delivery?.delivery_partner || (order as any)?.deliveryPartner;
-    if (localPartner && localPartner.name) return localPartner;
-    if (deliveryPartnerName && deliveryPartnerName !== 'Delivery Partner') {
-      const fallbackPartner = (order as any)?.deliveryPartner || (order as any)?.delivery?.delivery_partner;
-      return {
-        name: deliveryPartnerName,
-        rating: fallbackPartner?.rating || 4.9,
-        vehicleType: fallbackPartner?.vehicleType || fallbackPartner?.vehicle_type || 'Express Delivery Bike',
-        vehicleNumber: fallbackPartner?.vehicleNumber || fallbackPartner?.vehicle_number || fallbackPartner?.vehicle_no,
-        avatarUrl: fallbackPartner?.avatarUrl || fallbackPartner?.avatar_url || null,
-        phone: fallbackPartner?.phone || '+91 87774 00280'
-      };
+    if (localPartner && typeof localPartner.name === 'string' && localPartner.name.trim()) {
+      return localPartner;
     }
     return null;
-  }, [backendRider, order, deliveryPartnerName]);
+  }, [backendRider, order]);
 
   const isDelivered = (order?.status || '').toLowerCase() === 'delivered';
 

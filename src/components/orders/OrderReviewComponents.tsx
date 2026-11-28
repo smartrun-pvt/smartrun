@@ -32,7 +32,17 @@ export interface RiderDetailsCardProps {
 
 export const RiderDetailsCard: React.FC<RiderDetailsCardProps> = ({ rider }) => {
   const [avatarError, setAvatarError] = useState(false);
-  const ratingVal = typeof rider.rating === 'number' ? rider.rating : 4.8;
+
+  const cleanName = typeof rider?.name === 'string' ? rider.name.trim() : '';
+  if (!cleanName) return null;
+
+  const rawRating =
+    typeof rider.rating === 'number'
+      ? rider.rating
+      : rider.rating != null && rider.rating !== ''
+        ? Number(rider.rating)
+        : NaN;
+  const ratingVal = Number.isFinite(rawRating) && rawRating > 0 ? rawRating : null;
   const cleanPhone = (rider.phone || '').trim();
   const rawAvatar = (rider as any).avatar_url || (rider as any).avatarUrl;
   const avatar = typeof rawAvatar === 'string' && rawAvatar.trim() && !avatarError ? rawAvatar.trim() : null;
@@ -43,10 +53,10 @@ export const RiderDetailsCard: React.FC<RiderDetailsCardProps> = ({ rider }) => 
     (rider as any).vehicle_no ||
     (rider as any).vehicleNo;
 
-  const vehicleType =
+  const rawVehicleType =
     (rider as any).vehicle_type ||
-    (rider as any).vehicleType ||
-    'Express Delivery Bike';
+    (rider as any).vehicleType;
+  const vehicleType = typeof rawVehicleType === 'string' && rawVehicleType.trim() ? rawVehicleType.trim() : null;
 
   return (
     <div
@@ -59,7 +69,7 @@ export const RiderDetailsCard: React.FC<RiderDetailsCardProps> = ({ rider }) => 
           {avatar ? (
             <img
               src={avatar}
-              alt={rider.name}
+              alt={cleanName}
               className="w-full h-full object-cover"
               referrerPolicy="no-referrer"
               onError={() => setAvatarError(true)}
@@ -82,26 +92,29 @@ export const RiderDetailsCard: React.FC<RiderDetailsCardProps> = ({ rider }) => 
             )}
           </div>
           <h3 className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
-            {rider.name}
+            {cleanName}
           </h3>
 
-          {/* Star rating of rider & Vehicle Details */}
-          <div className="flex items-center flex-wrap gap-1.5 mt-0.5">
-            <div className="flex items-center">
-              <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400 inline" />
+          {/* Star rating of rider & Vehicle Details (rendered only when real values exist) */}
+          {(ratingVal !== null || vehicleType) && (
+            <div className="flex items-center flex-wrap gap-1.5 mt-0.5">
+              {ratingVal !== null && (
+                <>
+                  <div className="flex items-center">
+                    <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400 inline" />
+                  </div>
+                  <span className="text-xs font-black text-slate-800">
+                    {ratingVal.toFixed(1)}
+                  </span>
+                </>
+              )}
+              {vehicleType && (
+                <span className="text-[11px] text-slate-400 font-medium">
+                  {ratingVal !== null ? `• ${vehicleType}` : vehicleType}
+                </span>
+              )}
             </div>
-            <span className="text-xs font-black text-slate-800">
-              {ratingVal.toFixed(1)}
-            </span>
-            <span className="text-[11px] text-slate-400 font-medium">
-              • Express Dispatch
-            </span>
-            {vehicleType && (
-              <span className="text-[11px] text-slate-400 font-medium hidden sm:inline">
-                • {vehicleType}
-              </span>
-            )}
-          </div>
+          )}
         </div>
       </div>
 

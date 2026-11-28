@@ -4,13 +4,13 @@ import path from "node:path";
 export interface RiderAssignmentRecord {
   id: string;
   name: string;
-  phone: string;
-  rating: number;
-  totalDeliveries: number;
-  vehicleType: string;
-  vehicle_type: string;
-  vehicleNumber: string;
-  vehicle_number: string;
+  phone: string | null;
+  rating: number | null;
+  totalDeliveries: number | null;
+  vehicleType: string | null;
+  vehicle_type: string | null;
+  vehicleNumber: string | null;
+  vehicle_number: string | null;
   avatarUrl: string | null;
   avatar_url: string | null;
   assignedAt: string;
@@ -84,25 +84,36 @@ export function normalizeRiderAssignment(
   orderId: string,
   raw: Record<string, any>
 ): RiderAssignmentRecord {
-  const vehicleType = String(raw.vehicleType || raw.vehicle_type || "Express Delivery Bike").trim();
-  const vehicleNumber = String(raw.vehicleNumber || raw.vehicle_number || "WB 02 AR 4491").trim();
+  const rawVehicleType = raw.vehicleType ?? raw.vehicle_type;
+  const vehicleType =
+    typeof rawVehicleType === "string" && rawVehicleType.trim() ? rawVehicleType.trim() : null;
+  const rawVehicleNumber = raw.vehicleNumber ?? raw.vehicle_number ?? raw.vehicle_no;
+  const vehicleNumber =
+    typeof rawVehicleNumber === "string" && rawVehicleNumber.trim()
+      ? rawVehicleNumber.trim()
+      : null;
   const avatarUrl =
     raw.avatarUrl !== undefined
       ? raw.avatarUrl || null
       : raw.avatar_url !== undefined
         ? raw.avatar_url || null
         : null;
-  const parsedRating = Number(raw.rating);
-  const parsedTotal = Number(raw.totalDeliveries ?? raw.total_deliveries);
+  const rawPhone = raw.phone ?? raw.phone_number ?? raw.mobile;
+  const phone = typeof rawPhone === "string" && rawPhone.trim() ? rawPhone.trim() : null;
+  const hasRating = raw.rating !== undefined && raw.rating !== null && raw.rating !== "";
+  const parsedRating = hasRating ? Number(raw.rating) : NaN;
+  const rawTotal = raw.totalDeliveries ?? raw.total_deliveries ?? raw.total_completed;
+  const hasTotal = rawTotal !== undefined && rawTotal !== null && rawTotal !== "";
+  const parsedTotal = hasTotal ? Number(rawTotal) : NaN;
 
   return {
     id: String(raw.id || raw.rider_id || `rider_${String(orderId).slice(-4)}`).trim(),
-    name: String(raw.name || "Debabrata Das").trim(),
-    phone: String(raw.phone || "+91 87774 00280").trim(),
+    name: String(raw.name || raw.full_name || "").trim(),
+    phone,
     rating: Number.isFinite(parsedRating)
       ? Math.min(5, Math.max(0, Math.round(parsedRating * 100) / 100))
-      : 4.9,
-    totalDeliveries: Number.isFinite(parsedTotal) ? Math.max(0, Math.round(parsedTotal)) : 168,
+      : null,
+    totalDeliveries: Number.isFinite(parsedTotal) ? Math.max(0, Math.round(parsedTotal)) : null,
     vehicleType,
     vehicle_type: vehicleType,
     vehicleNumber,
@@ -119,11 +130,11 @@ export function riderAssignmentToDbRow(orderId: string, rider: RiderAssignmentRe
     order_id: String(orderId).trim(),
     rider_id: rider.id,
     name: rider.name,
-    phone: rider.phone,
-    rating: rider.rating,
-    total_deliveries: rider.totalDeliveries,
-    vehicle_type: rider.vehicleType || rider.vehicle_type,
-    vehicle_number: rider.vehicleNumber || rider.vehicle_number,
+    phone: rider.phone ?? null,
+    rating: rider.rating ?? null,
+    total_deliveries: rider.totalDeliveries ?? null,
+    vehicle_type: rider.vehicleType ?? rider.vehicle_type ?? null,
+    vehicle_number: rider.vehicleNumber ?? rider.vehicle_number ?? null,
     avatar_url: rider.avatarUrl ?? rider.avatar_url ?? null,
     assigned_at: normalizeIsoTimestamp(rider.assignedAt, nowIso),
     updated_at: nowIso,

@@ -51,6 +51,11 @@ import {
   rotateInternalPhoneUserPasswords
 } from "./src/utils/internalPasswordRotation";
 import { createSupabaseRuntimeStore } from "./src/utils/supabaseRuntimeStore";
+import { DELIVERY_PARTNER_PUBLIC_COLUMNS } from "./src/utils/deliveryPartnerPolicy";
+import {
+  verifySufficientStock,
+  decrementOrderStockIdempotently
+} from "./src/utils/serverStockHelper";
 import {
   resolveAuthoritativeOrderItems,
   verifyRazorpayOrderPaymentStatus,
@@ -4310,6 +4315,20 @@ async function startServer() {
         }
 
         if (!isExistingSameUserOrder) {
+          // 3.2 Pre-check live inventory BEFORE writing the order row so insufficient stock never creates a partial order
+          const preStockCheck = await verifySufficientStock(sb, formattedServerItems);
+          if ("code" in preStockCheck) {
+            return res.status(preStockCheck.code === "INSUFFICIENT_STOCK" ? 409 : 503).json({
+              success: false,
+              code: preStockCheck.code,
+              productId: preStockCheck.productId,
+              available: preStockCheck.available,
+              requested: preStockCheck.requested,
+              message: preStockCheck.message
+            });
+          }
+
+          let orderRowInserted = false;
           try {
             const { error: insertError } = await sb.from("orders").insert({
               id: orderDbId,
@@ -4377,9 +4396,62 @@ async function startServer() {
               } else {
                 console.warn("[Server /api/order DB Insert Notice]:", insertError.message || insertError);
               }
+            } else {
+              orderRowInserted = true;
             }
           } catch (dbErr) {
             console.warn("[Server /api/order DB Insert Notice]:", dbErr);
+          }
+
+          // 3.3 Write order_items rows and decrement stock server-side with (order_id, product_id) idempotency
+          if (!isExistingSameUserOrder && orderRowInserted) {
+            if (formattedServerItems.length > 0) {
+              try {
+                const orderItemsRows = formattedServerItems.map((item) => ({
+                  id: crypto.randomUUID(),
+                  order_id: orderDbId,
+                  product_id: item.product?.id ? String(item.product.id) : null,
+                  product_name: item.product?.name || "Item",
+                  product_image: item.product?.image || null,
+                  brand: item.product?.brand || "Giriraj Power",
+                  unit: item.product?.unit || "piece",
+                  quantity: item.quantity || 1,
+                  price_at_purchase: item.product?.price || 0
+                }));
+                const { error: oiError } = await sb.from("order_items").insert(orderItemsRows);
+                if (oiError) {
+                  console.warn("[Server /api/order order_items Insert Notice]:", oiError.message || oiError);
+                }
+              } catch (oiErr) {
+                console.warn("[Server /api/order order_items Insert Notice]:", oiErr);
+              }
+            }
+
+            // Skip stock decrement only when online payment failed verification (saved as pending)
+            if (!razorpayAmountVerificationError) {
+              const stockDecResult = await decrementOrderStockIdempotently(
+                sb,
+                orderDbId,
+                formattedServerItems
+              );
+              if ("code" in stockDecResult) {
+                // Roll back newly created order_items + orders row so zero partial order persists
+                try {
+                  await sb.from("order_items").delete().eq("order_id", orderDbId);
+                  await sb.from("orders").delete().eq("id", orderDbId);
+                } catch (cleanupErr) {
+                  console.error("[Server /api/order Partial Order Rollback Notice]:", cleanupErr);
+                }
+                return res.status(stockDecResult.code === "INSUFFICIENT_STOCK" ? 409 : 500).json({
+                  success: false,
+                  code: stockDecResult.code,
+                  productId: stockDecResult.productId,
+                  available: stockDecResult.available,
+                  requested: stockDecResult.requested,
+                  message: stockDecResult.message
+                });
+              }
+            }
           }
         }
       }
@@ -4710,35 +4782,7 @@ async function startServer() {
         });
       }
 
-      // 2. Check live rider GPS cache
-      const live = liveRiderLocations.get(orderId);
-      if (live && live.riderName && !live.riderName.toLowerCase().includes("bikash") && live.riderName !== "Delivery Partner") {
-        const liveRiderObj = {
-          id: live.partnerId || `rider_${orderId.slice(-4)}`,
-          name: live.riderName,
-          phone: "+91 87774 00280",
-          rating: 4.9,
-          totalDeliveries: 185,
-          vehicleType: "Express Delivery Bike",
-          vehicle_type: "Express Delivery Bike",
-          vehicleNumber: "WB 02 AR 4491",
-          vehicle_number: "WB 02 AR 4491",
-          avatarUrl: null,
-          avatar_url: null,
-          assignedAt: live.updatedAt
-        };
-        // Persist to Supabase rider_assignments
-        await supabaseRuntimeStore.upsertRiderAssignment(orderId, liveRiderObj);
-
-        return res.status(200).json({
-          success: true,
-          assigned: true,
-          orderId,
-          rider: liveRiderObj
-        });
-      }
-
-      // 3. Check Supabase DB
+      // 2. Check Supabase DB for real assigned delivery partner (no hardcoded sample fallbacks)
       const sb = getServerSupabase();
       if (sb) {
         try {
@@ -4754,11 +4798,11 @@ async function startServer() {
               try { partner = JSON.parse(partner); } catch {}
             }
 
-            // If delivery_partner_id is present, query delivery_partners table
+            // If delivery_partner_id is present, query delivery_partners table with explicit columns
             if (!partner && orderData.delivery_partner_id) {
               const { data: partnerRow } = await sb
                 .from("delivery_partners")
-                .select("*")
+                .select(DELIVERY_PARTNER_PUBLIC_COLUMNS)
                 .eq("id", orderData.delivery_partner_id)
                 .maybeSingle();
               if (partnerRow) {
@@ -4778,7 +4822,7 @@ async function startServer() {
                 if (!partner && delivRow.delivery_partner_id) {
                   const { data: pRow } = await sb
                     .from("delivery_partners")
-                    .select("*")
+                    .select(DELIVERY_PARTNER_PUBLIC_COLUMNS)
                     .eq("id", delivRow.delivery_partner_id)
                     .maybeSingle();
                   if (pRow) partner = pRow;
@@ -4789,16 +4833,23 @@ async function startServer() {
             if (partner && (partner.name || partner.full_name || partner.rider_name)) {
               const rawName = (partner.name || partner.full_name || partner.rider_name || "").replace(/⚡/g, "").trim();
               if (rawName && !rawName.toLowerCase().includes("bikash")) {
+                const rawPhone = partner.phone || partner.mobile || partner.phone_number || null;
+                const rawRating = partner.rating !== undefined && partner.rating !== null && partner.rating !== "" ? Number(partner.rating) : NaN;
+                const rawTotal = partner.total_completed ?? partner.totalDeliveries ?? partner.total_deliveries;
+                const parsedTotal = rawTotal !== undefined && rawTotal !== null && rawTotal !== "" ? Number(rawTotal) : NaN;
+                const vehicleType = partner.vehicle_type || partner.vehicleType || null;
+                const vehicleNumber = partner.vehicle_number || partner.vehicleNumber || partner.vehicle_no || null;
+
                 const riderObj = {
                   id: partner.id ? String(partner.id) : `rider_${orderId.slice(-4)}`,
                   name: rawName,
-                  phone: String(partner.phone || partner.mobile || partner.phone_number || "+91 87774 00280"),
-                  rating: typeof partner.rating === "number" ? partner.rating : Number(partner.rating) || 4.9,
-                  totalDeliveries: Number(partner.total_completed || partner.totalDeliveries || 150),
-                  vehicleType: partner.vehicle_type || partner.vehicleType || "Hero Electric / Bike",
-                  vehicle_type: partner.vehicle_type || partner.vehicleType || "Hero Electric / Bike",
-                  vehicleNumber: partner.vehicle_number || partner.vehicleNumber || partner.vehicle_no || "WB 02 AR 4491",
-                  vehicle_number: partner.vehicle_number || partner.vehicleNumber || partner.vehicle_no || "WB 02 AR 4491",
+                  phone: rawPhone ? String(rawPhone).trim() : null,
+                  rating: Number.isFinite(rawRating) && rawRating > 0 ? rawRating : null,
+                  totalDeliveries: Number.isFinite(parsedTotal) ? Math.max(0, Math.round(parsedTotal)) : null,
+                  vehicleType,
+                  vehicle_type: vehicleType,
+                  vehicleNumber,
+                  vehicle_number: vehicleNumber,
                   avatarUrl: partner.avatar_url || partner.avatarUrl || null,
                   avatar_url: partner.avatar_url || partner.avatarUrl || null,
                   assignedAt: partner.assigned_at || new Date().toISOString()
@@ -4845,17 +4896,30 @@ async function startServer() {
         return res.status(400).json({ success: false, message: "Order ID is required." });
       }
 
-      const { name, phone, rating, vehicleType, vehicle_type, vehicleNumber, vehicle_number, avatarUrl, avatar_url, partnerId } = req.body || {};
-      const chosenVehicleNumber = vehicleNumber || vehicle_number || "WB 02 AR 4491";
-      const chosenVehicleType = vehicleType || vehicle_type || "Express Delivery Bike";
+      const { name, phone, rating, totalDeliveries, total_deliveries, vehicleType, vehicle_type, vehicleNumber, vehicle_number, avatarUrl, avatar_url, partnerId } = req.body || {};
+      const cleanName = typeof name === "string" ? name.trim() : "";
+      if (!cleanName) {
+        return res.status(400).json({ success: false, message: "Delivery partner name is required." });
+      }
+
+      const chosenVehicleNumber = typeof (vehicleNumber || vehicle_number) === "string" && (vehicleNumber || vehicle_number).trim()
+        ? String(vehicleNumber || vehicle_number).trim()
+        : null;
+      const chosenVehicleType = typeof (vehicleType || vehicle_type) === "string" && (vehicleType || vehicle_type).trim()
+        ? String(vehicleType || vehicle_type).trim()
+        : null;
+      const chosenPhone = typeof phone === "string" && phone.trim() ? phone.trim() : null;
       const chosenAvatarUrl = avatarUrl || avatar_url || null;
+      const parsedRating = rating !== undefined && rating !== null && rating !== "" ? Number(rating) : NaN;
+      const rawTotal = totalDeliveries ?? total_deliveries;
+      const parsedTotal = rawTotal !== undefined && rawTotal !== null && rawTotal !== "" ? Number(rawTotal) : NaN;
 
       const riderObj = {
         id: partnerId || `rider_${Date.now()}`,
-        name: (name || "Debabrata Das").trim(),
-        phone: (phone || "+91 87774 00280").trim(),
-        rating: typeof rating === "number" ? rating : 4.9,
-        totalDeliveries: 168,
+        name: cleanName,
+        phone: chosenPhone,
+        rating: Number.isFinite(parsedRating) && parsedRating > 0 ? Math.min(5, parsedRating) : null,
+        totalDeliveries: Number.isFinite(parsedTotal) ? Math.max(0, Math.round(parsedTotal)) : null,
         vehicleType: chosenVehicleType,
         vehicle_type: chosenVehicleType,
         vehicleNumber: chosenVehicleNumber,
@@ -5274,6 +5338,19 @@ async function startServer() {
         });
       }
 
+      // Check live stock availability BEFORE opening Razorpay payment so payment never completes on out-of-stock items
+      const stockCheck = await verifySufficientStock(sb, pricingResult.formattedServerItems);
+      if ("code" in stockCheck) {
+        return res.status(stockCheck.code === "INSUFFICIENT_STOCK" ? 409 : 503).json({
+          success: false,
+          code: stockCheck.code,
+          productId: stockCheck.productId,
+          available: stockCheck.available,
+          requested: stockCheck.requested,
+          message: stockCheck.message
+        });
+      }
+
       const serverGrandTotal = pricingResult.grandTotal;
       if (!Number.isFinite(serverGrandTotal) || serverGrandTotal <= 0) {
         return res.status(400).json({
@@ -5586,6 +5663,16 @@ async function startServer() {
         });
 
         if (!("effectiveAmount" in refundValidation)) {
+          writeAuditLog(req, {
+            actorType: "customer",
+            actorId: authUser?.id || null,
+            action: "payment.refund",
+            entityType: "order",
+            entityId: cleanOrderId || cleanPaymentId || null,
+            outcome: "failure",
+            severity: "warn",
+            metadata: { paymentId: cleanPaymentId, requestedAmount: effectiveAmount, error: refundValidation.message }
+          });
           return res.status(refundValidation.status).json({
             success: false,
             message: refundValidation.message
@@ -5609,11 +5696,34 @@ async function startServer() {
       });
 
       if (isTestPayment && !canSimulate) {
+        writeAuditLog(req, {
+          actorType: isAuthAdmin ? "admin" : "customer",
+          actorId: authUser?.id || null,
+          action: "payment.refund",
+          entityType: "order",
+          entityId: cleanOrderId || cleanPaymentId || null,
+          outcome: "failure",
+          severity: "warn",
+          metadata: { paymentId: cleanPaymentId, reason: "simulated_refund_blocked_in_production" }
+        });
         return res.status(403).json({
           success: false,
           message: "Simulated test refunds are disabled in production mode."
         });
       }
+
+      // Audit log: refund start (before executing sandbox or live Razorpay call)
+      writeAuditLog(req, {
+        actorType: isAuthAdmin ? "admin" : "customer",
+        actorId: authUser?.id || null,
+        action: "payment.refund_start",
+        entityType: "order",
+        entityId: cleanOrderId || cleanPaymentId || null,
+        after: { amount: effectiveAmount || 0, simulated: canSimulate },
+        outcome: "pending",
+        severity: "info",
+        metadata: { paymentId: cleanPaymentId, reason }
+      });
 
       // Dev-only sandbox test refund (strictly disallowed when NODE_ENV === "production")
       if (canSimulate) {
@@ -5645,6 +5755,16 @@ async function startServer() {
       const razorpay = getRazorpayClient();
 
       if (!razorpay) {
+        writeAuditLog(req, {
+          actorType: isAuthAdmin ? "admin" : "customer",
+          actorId: authUser?.id || null,
+          action: "payment.refund",
+          entityType: "order",
+          entityId: cleanOrderId || cleanPaymentId || null,
+          outcome: "failure",
+          severity: "error",
+          metadata: { paymentId: cleanPaymentId, amount: effectiveAmount, error: "razorpay_not_configured" }
+        });
         return res.status(503).json({
           success: false,
           error: "Razorpay refund service is not configured on the server.",
@@ -5668,6 +5788,16 @@ async function startServer() {
       }
 
       if (!targetPaymentId) {
+        writeAuditLog(req, {
+          actorType: isAuthAdmin ? "admin" : "customer",
+          actorId: authUser?.id || null,
+          action: "payment.refund",
+          entityType: "order",
+          entityId: cleanOrderId || null,
+          outcome: "failure",
+          severity: "warn",
+          metadata: { amount: effectiveAmount, error: "missing_payment_id" }
+        });
         return res.status(400).json({
           success: false,
           error: "Payment ID is required to process a live refund.",
@@ -5744,6 +5874,15 @@ async function startServer() {
       }
     } catch (err: any) {
       console.error("Razorpay refund processing error:", err);
+      writeAuditLog(req, {
+        actorType: "system",
+        action: "payment.refund",
+        entityType: "order",
+        entityId: typeof req.body?.orderId === "string" ? req.body.orderId.trim() : null,
+        outcome: "failure",
+        severity: "error",
+        metadata: { error: err?.message || "Unexpected refund processing error" }
+      });
       return res.status(500).json({
         success: false,
         error: err?.message || "Failed to process Razorpay refund.",
