@@ -124,12 +124,14 @@ export function getClientDeviceInfo(): ClientDeviceInfo {
 }
 
 const LAST_ALERT_STORAGE_KEY = 'giriraj_last_login_alert_v1';
-const SESSION_ALERT_KEY = 'giriraj_session_alert_sent';
+const BURST_DEDUP_MS = 15000;
 
 /**
- * Triggers the login notification email to the authenticated user.
- * Implements intelligent debouncing (2 minutes window) to prevent duplicate spam
- * while ensuring every genuine sign-in sends a real-time security alert.
+ * Notifies the backend of a login event so the server can evaluate the
+ * new-IP-only security email policy (sending an alert ONLY if the user's
+ * current IP address has never been seen for this account in the past).
+ * Uses a short 15-second burst guard solely to collapse simultaneous auth
+ * listener events without blocking a genuine network/IP change after re-login.
  */
 export async function sendLoginNotificationEmail(payload: LoginAlertPayload): Promise<{ success: boolean; message?: string }> {
   const cleanEmail = (payload.email || '').trim().toLowerCase();
@@ -142,25 +144,18 @@ export async function sendLoginNotificationEmail(payload: LoginAlertPayload): Pr
     return { success: true, message: 'Login security alert skipped for initial account registration.' };
   }
 
-  // Check debounce unless explicitly forced
+  // Short burst deduplication (15s) to avoid double-firing from concurrent auth listeners
   if (!payload.force && typeof window !== 'undefined') {
     try {
-      const sessionSent = sessionStorage.getItem(SESSION_ALERT_KEY);
       const lastSentRaw = localStorage.getItem(`${LAST_ALERT_STORAGE_KEY}_${cleanEmail}`);
       const now = Date.now();
-
-      // If already sent in this tab session for this email, skip
-      if (sessionSent === cleanEmail) {
-        return { success: true, message: 'Login alert already recorded for this session.' };
-      }
-
-      // If sent in the last 120 seconds across tabs, skip duplicate
       if (lastSentRaw) {
         const lastSentTime = parseInt(lastSentRaw, 10);
-        if (!isNaN(lastSentTime) && now - lastSentTime < 120000) {
-          return { success: true, message: 'Login alert recently dispatched.' };
+        if (!isNaN(lastSentTime) && now - lastSentTime < BURST_DEDUP_MS) {
+          return { success: true, message: 'Login IP check already submitted.' };
         }
       }
+      localStorage.setItem(`${LAST_ALERT_STORAGE_KEY}_${cleanEmail}`, now.toString());
     } catch {
       // Continue if storage check errors
     }
@@ -212,7 +207,6 @@ export async function sendLoginNotificationEmail(payload: LoginAlertPayload): Pr
       clientTimeFormatted,
       clientLocation: detectedLocation,
       isNewAccount: payload.isNewAccount,
-      force: payload.force,
     };
 
     const targetUrl = API_BASE_URL ? `${API_BASE_URL}/api/auth/login-notification` : '/api/auth/login-notification';
@@ -227,19 +221,9 @@ export async function sendLoginNotificationEmail(payload: LoginAlertPayload): Pr
 
     const data = await res.json().catch(() => ({}));
 
-    // Record success in storage to avoid duplicate spam
-    if (typeof window !== 'undefined') {
-      try {
-        sessionStorage.setItem(SESSION_ALERT_KEY, cleanEmail);
-        localStorage.setItem(`${LAST_ALERT_STORAGE_KEY}_${cleanEmail}`, Date.now().toString());
-      } catch {
-        // ignore
-      }
-    }
-
     return {
       success: res.ok,
-      message: data.message || 'Login notification sent.',
+      message: data.message || 'Login IP check completed.',
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

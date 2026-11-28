@@ -490,3 +490,168 @@ export function canSubmitWithVisibleRecaptcha(params: {
   if (params.captchaMode === 'invisible') return true;
   return params.captchaStatus === 'verified';
 }
+
+export const VERIFIED_FIREBASE_PHONE_PROOF_TTL_MS = 5 * 60 * 1000;
+export const FRESH_OTP_FLOW_CLOCK_SKEW_MS = 15 * 1000;
+
+export interface VerifiedFirebasePhoneProofLike {
+  phone: string;
+  verifiedAt: number;
+  firebaseIdToken?: string;
+}
+
+/**
+ * Safely parses a timestamp (epoch ms, epoch seconds, or ISO/RFC date string) into epoch milliseconds.
+ */
+export function parseTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    // Values below 1e12 are Unix seconds (e.g. Firebase JWT auth_time)
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (Number.isFinite(numeric) && numeric > 0) {
+        return numeric < 1e12 ? numeric * 1000 : numeric;
+      }
+      return null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Checks whether a cached verified Firebase phone proof matches the requested phone
+ * and is still fresh within the verification TTL window.
+ */
+export function isRecentFirebasePhoneProofValid(
+  proof: VerifiedFirebasePhoneProofLike | null | undefined,
+  targetPhone: string,
+  nowMs: number = Date.now(),
+  ttlMs: number = VERIFIED_FIREBASE_PHONE_PROOF_TTL_MS
+): boolean {
+  if (!proof || !proof.phone || !proof.verifiedAt) return false;
+  const proofClean10 = String(proof.phone).replace(/\D/g, '').slice(-10);
+  const targetClean10 = String(targetPhone || '').replace(/\D/g, '').slice(-10);
+  if (!proofClean10 || proofClean10.length !== 10 || proofClean10 !== targetClean10) {
+    return false;
+  }
+  const age = nowMs - Number(proof.verifiedAt);
+  return age >= -FRESH_OTP_FLOW_CLOCK_SKEW_MS && age <= ttlMs;
+}
+
+/**
+ * Determines whether an already signed-in Firebase user (e.g. from Android Play Services
+ * instant verification or SMS auto-retrieval) was freshly authenticated for the active OTP flow,
+ * preventing both false "Verification session expired" errors and stale-session reuse.
+ */
+export function isFreshFirebaseUserForOtpFlow(params: {
+  userPhone?: string | null;
+  targetPhone: string;
+  lastSignInTime?: unknown;
+  flowStartedAtMs: number;
+  nowMs?: number;
+  ttlMs?: number;
+}): boolean {
+  const nowMs = params.nowMs ?? Date.now();
+  const ttlMs = params.ttlMs ?? VERIFIED_FIREBASE_PHONE_PROOF_TTL_MS;
+  const flowStartedAtMs = Number(params.flowStartedAtMs || 0);
+  if (flowStartedAtMs <= 0 || nowMs - flowStartedAtMs > ttlMs) {
+    return false;
+  }
+  const userClean10 = String(params.userPhone || '').replace(/\D/g, '').slice(-10);
+  const targetClean10 = String(params.targetPhone || '').replace(/\D/g, '').slice(-10);
+  if (!userClean10 || userClean10.length !== 10 || userClean10 !== targetClean10) {
+    return false;
+  }
+  const lastSignInMs = parseTimestampMs(params.lastSignInTime);
+  if (lastSignInMs === null) {
+    return false;
+  }
+  return (
+    lastSignInMs >= flowStartedAtMs - FRESH_OTP_FLOW_CLOCK_SKEW_MS &&
+    nowMs - lastSignInMs <= ttlMs
+  );
+}
+
+export type VerifyOtpStrategy =
+  | 'in_flight_native'
+  | 'cached_proof'
+  | 'native_verification_id'
+  | 'web_confirmation_result'
+  | 'web_verification_id'
+  | 'fresh_current_user'
+  | 'expired';
+
+/**
+ * Resolves the safest verification path when the user submits a 6-digit OTP code.
+ * Ensures an in-flight or just-completed native auto-verification or persisted Web
+ * verificationId is always honored instead of throwing a false session-expired error.
+ */
+export function resolveVerifyOtpStrategy(state: {
+  hasInFlightNative: boolean;
+  hasValidCachedProof: boolean;
+  hasNativeVerificationId: boolean;
+  hasWebConfirmationResult: boolean;
+  hasWebVerificationId: boolean;
+  hasFreshCurrentUser: boolean;
+}): VerifyOtpStrategy {
+  if (state.hasInFlightNative) return 'in_flight_native';
+  if (state.hasValidCachedProof) return 'cached_proof';
+  if (state.hasNativeVerificationId) return 'native_verification_id';
+  if (state.hasWebConfirmationResult) return 'web_confirmation_result';
+  if (state.hasWebVerificationId) return 'web_verification_id';
+  if (state.hasFreshCurrentUser) return 'fresh_current_user';
+  return 'expired';
+}
+
+/**
+ * Detects whether the mobile soft keyboard is open across both overlay keyboards
+ * (where only visualViewport shrinks) and Android WebView adjustResize keyboards
+ * (where both window.innerHeight and visualViewport.height shrink together).
+ */
+export function detectMobileKeyboardOpen(params: {
+  viewportWidth: number;
+  windowInnerHeight: number;
+  visualViewportHeight?: number | null;
+  baselineHeight: number;
+  isInputFocused: boolean;
+}): boolean {
+  if (params.viewportWidth >= 640) {
+    return false;
+  }
+  const innerH = Math.max(0, Number(params.windowInnerHeight) || 0);
+  const vvH =
+    typeof params.visualViewportHeight === 'number' && params.visualViewportHeight > 0
+      ? params.visualViewportHeight
+      : innerH;
+  const currentHeight = Math.min(innerH || vvH, vvH || innerH);
+  const baseline = Math.max(Number(params.baselineHeight) || 0, currentHeight);
+
+  if (baseline > 0) {
+    const heightDrop = baseline - currentHeight;
+    if (heightDrop >= 120 || currentHeight < baseline * 0.82) {
+      return true;
+    }
+  }
+
+  return Boolean(params.isInputFocused);
+}
+
+/**
+ * Under the SmartRun Android app, hides secondary login buttons (Google & Passkey)
+ * while the soft keyboard is open on the primary login step so only the typing area
+ * remains above the keyboard.
+ */
+export function shouldHideAndroidKeyboardExtras(params: {
+  isAndroidApp: boolean;
+  isKeyboardOpen: boolean;
+  authStep: string;
+}): boolean {
+  return Boolean(params.isAndroidApp && params.isKeyboardOpen && params.authStep === 'primary');
+}
+

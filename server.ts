@@ -40,8 +40,11 @@ import {
 } from "./src/utils/seoHelper";
 import {
   decodeBase64UrlToUtf8,
+  mergePasskeyRecords,
+  normalizeAndroidCredentialOptions,
   resolveWebAuthnRpConfig,
-  sanitizePasskeyDeviceName
+  sanitizePasskeyDeviceName,
+  sanitizePasskeyRecordForStorage
 } from "./src/utils/passkeyHelper";
 import { isInternalPhoneEmail } from "./src/utils/phoneSessionSecurity";
 import {
@@ -72,6 +75,13 @@ import {
   resolveTrustedClientIp,
   resolveServerAuthSecret
 } from "./src/utils/orderSecurity";
+import {
+  buildKnownLoginIpDocId,
+  evaluateNewIpLoginAlert,
+  normalizeLoginIp,
+  resolveOrderAdminEmails,
+  resolveResendSandboxFallbackEmail
+} from "./src/utils/securityEmailPolicy";
 
 dotenv.config();
 
@@ -421,16 +431,21 @@ async function dispatchResendEmail(options: ResendDispatchOptions): Promise<Rese
           });
         }
 
-        // If in Resend testing sandbox (unverified domain), also send copy to account owner
+        // If in Resend testing sandbox (unverified domain), optionally copy to env-configured sandbox fallback
         const errMsgNow = (res.error?.message || "").toLowerCase();
-        if (errMsgNow.includes("only send testing emails to your own email address") && recipient !== "noorpos.alerts@gmail.com") {
+        const sandboxFallbackEmail = resolveResendSandboxFallbackEmail(process.env);
+        if (
+          sandboxFallbackEmail &&
+          errMsgNow.includes("only send testing emails to your own email address") &&
+          recipient.toLowerCase() !== sandboxFallbackEmail
+        ) {
           try {
             await callResendApi(apiKey, {
               from: "SmartRun <onboarding@resend.dev>",
-              to: ["noorpos.alerts@gmail.com"],
-              subject: `[OTP for ${recipient}] ${options.subject}`,
+              to: [sandboxFallbackEmail],
+              subject: `[Resend Sandbox Copy for ${recipient}] ${options.subject}`,
               html: `<p style="font-family: sans-serif; font-size: 13px; color: #334155; margin-bottom: 16px;"><strong>Resend Test Mode Notice:</strong> Resend account is currently using the onboarding sandbox. Direct delivery was requested for <strong>${recipient}</strong>:</p>` + options.html,
-              text: `[OTP for ${recipient}] ` + (options.text || "")
+              text: `[Resend Sandbox Copy for ${recipient}] ` + (options.text || "")
             });
           } catch {}
         }
@@ -1206,6 +1221,8 @@ const RESEND_INBOUND_EMAIL = process.env.RESEND_INBOUND_EMAIL || "orders@oieldia
 const OFFICIAL_EMAIL = process.env.RESEND_INBOUND_EMAIL || "orders@oieldiakir.resend.app";
 const ADMIN_EMAILS: string[] = parseAdminEmailsEnv(process.env.ADMIN_EMAILS);
 const ADMIN_EMAIL = ADMIN_EMAILS.join(", ");
+const ORDER_ADMIN_EMAILS: string[] = resolveOrderAdminEmails(process.env);
+const ORDER_ADMIN_EMAIL = ORDER_ADMIN_EMAILS.join(", ");
 const ADMIN_WHATSAPP_NUMBER = process.env.ADMIN_WHATSAPP_NUMBER || "918777400280";
 
 // HTML Generator for Admin Alert when a Customer Buys a Product
@@ -1378,7 +1395,7 @@ function generateAdminOrderAlertHtml(order: any): string {
     <!-- Footer -->
     <div style="background-color: #0f172a; color: #94a3b8; padding: 18px; text-align: center; font-size: 11px;">
       SmartRun Store Admin Notification System • SmartRun materials pvt. ltd, Kheyadah Village, Bhagabanpur, Kolkata 700150<br>
-      Admin Alert Email: ${ADMIN_EMAIL}
+      Order Admin Alert: ${ORDER_ADMIN_EMAIL || ADMIN_EMAIL || OFFICIAL_EMAIL}
     </div>
   </div>
 </body>
@@ -4284,11 +4301,12 @@ async function startServer() {
       // Background Resend Notifications (skip duplicates on same-user idempotent retry)
       if (!isExistingSameUserOrder) {
         try {
-          if (ADMIN_EMAILS.length > 0) {
+          if (ORDER_ADMIN_EMAILS.length > 0) {
             const adminHtml = generateAdminOrderAlertHtml(authoritativeOrder);
             const adminSubject = `🚨 [NEW ORDER] ${shortDisplayId} (₹${serverGrandTotal.toLocaleString("en-IN")}) - ${authoritativeOrder.customerName}`;
             dispatchResendEmail({
-              to: ADMIN_EMAILS,
+              type: "order",
+              to: ORDER_ADMIN_EMAILS,
               subject: adminSubject,
               html: adminHtml,
               text: `New order ${shortDisplayId} placed by ${authoritativeOrder.customerName} (${authoritativeOrder.phone}). Amount: ₹${serverGrandTotal}.`
@@ -6265,9 +6283,14 @@ async function startServer() {
 
       // Dispatch alert email to admin if Resend is configured
       try {
-        const adminEmail = process.env.ADMIN_EMAIL || OFFICIAL_EMAIL;
+        const deletionAdminTarget =
+          ORDER_ADMIN_EMAILS.length > 0
+            ? ORDER_ADMIN_EMAILS
+            : ADMIN_EMAILS.length > 0
+              ? ADMIN_EMAILS
+              : OFFICIAL_EMAIL;
         await dispatchResendEmail({
-          to: adminEmail,
+          to: deletionAdminTarget,
           subject: `⚠️ [Admin Alert] Account Deletion Request - ${name || cleanPhone} (Scheduled in 7 Days)`,
           html: `
             <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
@@ -6964,6 +6987,7 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
       officialEmail: OFFICIAL_EMAIL,
       resendInboundEmail: RESEND_INBOUND_EMAIL,
       resendInboundDomain: RESEND_INBOUND_DOMAIN,
+      orderAdminConfigured: ORDER_ADMIN_EMAILS.length > 0,
       inboundWebhookUrl: "/api/resend/inbound",
       receivedCount: receivedEmailsStore.length,
       unreadCount,
@@ -7069,13 +7093,14 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
         attachments
       });
 
-      // If this was an order confirmation, also ensure Admin Alert is triggered in background when configured
-      if (type === "order_confirmation" && order && ADMIN_EMAILS.length > 0) {
+      // If this was an order confirmation, also ensure Order Admin Alert is triggered in background when configured
+      if (type === "order_confirmation" && order && ORDER_ADMIN_EMAILS.length > 0) {
         try {
           const adminHtml = generateAdminOrderAlertHtml(order);
           const adminSubject = `🚨 NEW ORDER #${order.id} (₹${(order.totalAmount || 0).toLocaleString('en-IN')}) - ${order.customerName || 'Customer'}`;
           dispatchResendEmail({
-            to: ADMIN_EMAILS,
+            type: "order",
+            to: ORDER_ADMIN_EMAILS,
             subject: adminSubject,
             html: adminHtml,
             text: `New order #${order.id} placed by ${order.customerName} (${order.phone}). Amount: ₹${order.totalAmount}. Address: ${order.address}, ${order.area}, PIN: ${order.pincode}.`
@@ -7283,9 +7308,10 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
       `;
 
       const dispatchResult =
-        ADMIN_EMAILS.length > 0
+        ORDER_ADMIN_EMAILS.length > 0
           ? await dispatchResendEmail({
-              to: ADMIN_EMAILS,
+              type: "order",
+              to: ORDER_ADMIN_EMAILS,
               subject,
               html,
               text: `🆘 Customer Help Alert: ${clientName} (${clientPhone}) needs assistance on Order #${displayOrderNum}. Current stage: ${statusLabel || status}. Rider: ${riderName || 'None'}. Amount: ₹${totalAmount || 0}.`
@@ -7300,13 +7326,134 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
   });
 
   // =========================================================================
-  // REAL-TIME LOGIN SECURITY ALERT DISPATCH (BINANCE / UBER / ZOMATO STYLE)
-  // Sends an immediate, beautifully styled security email when user logs in
-  // Includes timestamp, approximate location, device details & IP address
+  // REAL-TIME LOGIN SECURITY ALERT DISPATCH (NEW-IP-ONLY POLICY)
+  // Sends a security email ONLY when the user logs in from an IP address that
+  // has never been recorded for their account in the past. Known IPs are
+  // persisted in Firestore (and Supabase user_metadata when available) so
+  // stateless Cloud Run instances remember prior login IPs reliably.
   // =========================================================================
-  const recentLoginAlerts = new Map<string, number>();
+  const knownLoginIpsCache = new Map<string, string[]>();
+  const inFlightLoginIpChecks = new Map<string, Promise<any>>();
+  const SAFE_FIRESTORE_USER_ID_RE = /^[a-zA-Z0-9_\-]{1,128}$/;
+  const UUID_LOGIN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-  app.post("/api/auth/login-notification", async (req, res) => {
+  async function loadKnownLoginIps(cleanEmail: string, rawUserId?: string): Promise<string[]> {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const addIps = (list: unknown) => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        const norm = normalizeLoginIp(typeof item === "string" ? item : "");
+        if (norm && !seen.has(norm)) {
+          seen.add(norm);
+          merged.push(norm);
+        }
+      }
+    };
+
+    const cached = knownLoginIpsCache.get(cleanEmail);
+    if (cached) addIps(cached);
+
+    const emailDocId = buildKnownLoginIpDocId(cleanEmail);
+    const cleanUid = typeof rawUserId === "string" ? rawUserId.trim() : "";
+
+    // 1. Firestore persistent known IP history (keyed by email hash + optional userId)
+    if (serverFirestore) {
+      const docIds = [emailDocId];
+      if (cleanUid && SAFE_FIRESTORE_USER_ID_RE.test(cleanUid) && cleanUid !== emailDocId) {
+        docIds.push(cleanUid);
+      }
+      await Promise.all(
+        docIds.map(async (docId) => {
+          try {
+            const snap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users", docId));
+            if (snap.exists()) {
+              addIps(snap.data()?.knownLoginIps);
+            }
+          } catch (e: any) {
+            console.debug(`[Login IP History] Firestore read notice (${docId}):`, e?.message || e);
+          }
+        })
+      );
+    }
+
+    // 2. Supabase Auth user_metadata.known_login_ips (if UUID + service role key configured)
+    const sb = getServerSupabase();
+    if (sb?.auth?.admin && cleanUid && UUID_LOGIN_ID_RE.test(cleanUid)) {
+      try {
+        const { data: userRec } = await sb.auth.admin.getUserById(cleanUid).catch(() => ({ data: null }));
+        addIps(userRec?.user?.user_metadata?.known_login_ips);
+      } catch (e: any) {
+        console.debug("[Login IP History] Supabase metadata read notice:", e?.message || e);
+      }
+    }
+
+    knownLoginIpsCache.set(cleanEmail, merged);
+    return merged;
+  }
+
+  async function persistKnownLoginIps(cleanEmail: string, knownIps: string[], rawUserId?: string): Promise<void> {
+    knownLoginIpsCache.set(cleanEmail, knownIps);
+    const updatedAt = new Date().toISOString();
+    const emailDocId = buildKnownLoginIpDocId(cleanEmail);
+    const cleanUid = typeof rawUserId === "string" ? rawUserId.trim() : "";
+
+    if (serverFirestore) {
+      const docIds = [emailDocId];
+      if (cleanUid && SAFE_FIRESTORE_USER_ID_RE.test(cleanUid) && cleanUid !== emailDocId) {
+        docIds.push(cleanUid);
+      }
+      await Promise.all(
+        docIds.map(async (docId) => {
+          try {
+            await firestoreSetDoc(
+              firestoreDoc(serverFirestore, "users", docId),
+              {
+                knownLoginIps: knownIps,
+                knownLoginIpsUpdatedAt: updatedAt
+              },
+              { merge: true }
+            );
+          } catch (e: any) {
+            console.warn(`[Login IP History] Firestore write notice (${docId}):`, e?.message || e);
+          }
+        })
+      );
+    }
+
+    const sb = getServerSupabase();
+    if (sb?.auth?.admin && cleanUid && UUID_LOGIN_ID_RE.test(cleanUid)) {
+      try {
+        const { data: existing } = await sb.auth.admin.getUserById(cleanUid).catch(() => ({ data: null }));
+        if (existing?.user) {
+          const prevMeta = existing.user.user_metadata || {};
+          await sb.auth.admin.updateUserById(cleanUid, {
+            user_metadata: {
+              ...prevMeta,
+              known_login_ips: knownIps,
+              known_login_ips_updated_at: updatedAt
+            }
+          });
+        }
+      } catch (e: any) {
+        console.debug("[Login IP History] Supabase metadata write notice:", e?.message || e);
+      }
+    }
+  }
+
+  async function recordBaselineLoginIp(cleanEmail: string, rawUserId: string | undefined, rawIp: string): Promise<void> {
+    const normalized = normalizeLoginIp(rawIp);
+    if (!normalized) return;
+    const existingIps = await loadKnownLoginIps(cleanEmail, rawUserId);
+    const decision = evaluateNewIpLoginAlert({
+      ip: normalized,
+      knownIps: existingIps,
+      isNewAccount: true
+    });
+    await persistKnownLoginIps(cleanEmail, decision.updatedKnownIps, rawUserId);
+  }
+
+  app.post("/api/auth/login-notification", emailOtpLimiter, async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
       const {
@@ -7323,117 +7470,149 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
         clientTime,
         clientTimeFormatted,
         clientLocation,
-        isNewAccount,
-        force
+        isNewAccount
       } = req.body || {};
 
-      // Guard: Brand-new registrations receive the Welcome Email, NOT the login alert
-      if (isNewAccount === true) {
-        return res.status(200).json({
-          success: true,
-          message: "Login security alert skipped for initial account registration (welcome email is dispatched).",
-          skippedForNewRegistration: true
-        });
-      }
-
-      const cleanEmail = (email || "").trim().toLowerCase();
-      if (!cleanEmail || !cleanEmail.includes("@") || !cleanEmail.includes(".")) {
+      const cleanEmail = String(email || "").trim().toLowerCase();
+      if (!cleanEmail || !cleanEmail.includes("@") || !cleanEmail.includes(".") || cleanEmail.includes("@girirajpower.internal")) {
         return res.status(400).json({
           success: false,
           message: "A valid email address is required to dispatch login notification."
         });
       }
 
-      // In-memory deduplication (suppress duplicate triggers within 60s for the same account)
-      const now = Date.now();
-      const lastSent = recentLoginAlerts.get(cleanEmail);
-      if (!force && lastSent && now - lastSent < 60000) {
+      // Use Express trust-proxy-verified IP (cannot be spoofed via arbitrary X-Forwarded-For headers)
+      const clientIp = normalizeLoginIp(getClientIp(req));
+
+      // Serialize concurrent login-notification calls for the same email so parallel auth listeners
+      // never race and send duplicate emails for the same new IP address.
+      const prevLock = inFlightLoginIpChecks.get(cleanEmail) || Promise.resolve();
+      let releaseLock!: () => void;
+      const nextLock = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      inFlightLoginIpChecks.set(cleanEmail, prevLock.then(() => nextLock));
+
+      await prevLock;
+      try {
+        const knownIps = await loadKnownLoginIps(cleanEmail, typeof userId === "string" ? userId : undefined);
+        const decision = evaluateNewIpLoginAlert({
+          ip: clientIp,
+          knownIps,
+          isNewAccount: isNewAccount === true
+        });
+
+        // Brand-new registrations record their initial IP as known and receive the Welcome Email instead
+        if (decision.reason === "new_account_baseline") {
+          await persistKnownLoginIps(cleanEmail, decision.updatedKnownIps, typeof userId === "string" ? userId : undefined);
+          return res.status(200).json({
+            success: true,
+            skipped: true,
+            isNewIp: false,
+            reason: decision.reason,
+            message: "Login security alert skipped for initial account registration (initial IP recorded as trusted baseline).",
+            skippedForNewRegistration: true
+          });
+        }
+
+        // Known IP or unresolvable IP: never send a security alert email
+        if (!decision.shouldSendSecurityAlert) {
+          if (decision.reason === "known_ip") {
+            // Keep LRU ordering fresh in memory without forcing unnecessary writes if already newest
+            knownLoginIpsCache.set(cleanEmail, decision.updatedKnownIps);
+          }
+          return res.status(200).json({
+            success: true,
+            skipped: true,
+            isNewIp: false,
+            reason: decision.reason,
+            message:
+              decision.reason === "known_ip"
+                ? "Login from previously recognized IP address; security alert email skipped."
+                : "Client IP unavailable; security alert email skipped."
+          });
+        }
+
+        // New IP never seen before for this account -> persist IP first so retries cannot duplicate, then dispatch alert
+        await persistKnownLoginIps(cleanEmail, decision.updatedKnownIps, typeof userId === "string" ? userId : undefined);
+
+        // Determine approximate location
+        let finalLocation = String(clientLocation || "").trim();
+        if (!finalLocation) {
+          const cfCity = req.headers["cf-ipcity"] as string;
+          const cfRegion = req.headers["cf-ipregion"] as string;
+          const cfCountry = req.headers["cf-ipcountry"] as string;
+          if (cfCity || cfRegion || cfCountry) {
+            finalLocation = [cfCity, cfRegion, cfCountry === "IN" ? "India" : cfCountry].filter(Boolean).join(", ");
+          }
+        }
+        if (!finalLocation || finalLocation === "Unknown" || finalLocation.toLowerCase().includes("undefined")) {
+          finalLocation = "Kolkata, India";
+        } else if (finalLocation.toLowerCase().includes("kolkata")) {
+          finalLocation = "Kolkata, India";
+        }
+
+        // Format time in IST
+        const displayTime =
+          clientTimeFormatted ||
+          new Date().toLocaleString("en-IN", {
+            timeZone: "Asia/Kolkata",
+            dateStyle: "full",
+            timeStyle: "medium"
+          }) + " (IST)";
+
+        const timeIso = formatToIstIsoString(clientTime);
+        const rawUserAgent = userAgent || (req.headers["user-agent"] as string) || "";
+        const cleanPhone = String(phone || "").replace(/\D/g, "").slice(-10);
+        const resolvedAccountId =
+          accountId ||
+          (cleanPhone && cleanEmail
+            ? `${cleanEmail} (+91 ${cleanPhone})`
+            : cleanEmail || (cleanPhone ? `+91 ${cleanPhone}` : "Customer Account"));
+        const customerName = name || cleanEmail.split("@")[0] || "Valued Customer";
+
+        const html = generateLoginAlertEmailHtml({
+          customerName,
+          email: cleanEmail,
+          accountId: resolvedAccountId,
+          phone,
+          timeIso,
+          loginTime: displayTime,
+          ipAddress: decision.normalizedIp,
+          location: finalLocation,
+          device: device || "Mobile Device",
+          os: os || "Android",
+          browser: browser || "SmartRun App",
+          userAgent: rawUserAgent,
+          loginMethod: loginMethod || "Email & Password"
+        });
+
+        const subject = "Important: Login from new IP address and device";
+        const text = `Hi ${customerName},\nYour account ${resolvedAccountId} has logged in from a new IP address (${decision.normalizedIp}).\n\nIf this is not you, use the forgot password option immediately and reset your login credentials: https://www.smartrun.in/reset-password\n\nLocation:\t${finalLocation}\nIP:\t${decision.normalizedIp}\nDevice:\t${rawUserAgent || (device ? `${device} (${os || 'Android'})` : 'Mobile Device')}\nTime:\t${timeIso}\n\nWhy did I receive this e-mail? https://www.smartrun.in/faq#security-login-alerts\n\nSmartRun materials pvt. ltd, Kheyadah Village, Bhagabanpur, Kolkata 700150`;
+
+        const dispatchResult = await dispatchResendEmail({
+          type: "alert",
+          from: "SmartRun Security <alert@smartrun.in>",
+          to: cleanEmail,
+          subject,
+          html,
+          text
+        });
+
         return res.status(200).json({
           success: true,
-          message: "Login alert recently dispatched; duplicate suppressed.",
-          debounced: true
+          skipped: false,
+          isNewIp: true,
+          reason: "new_ip",
+          message: "Security login notification successfully dispatched for new IP address.",
+          details: dispatchResult
         });
-      }
-      recentLoginAlerts.set(cleanEmail, now);
-
-      // Extract client IP
-      const forwarded = req.headers["x-forwarded-for"];
-      let clientIp = "";
-      if (typeof forwarded === "string") {
-        clientIp = forwarded.split(",")[0].trim();
-      } else if (Array.isArray(forwarded) && forwarded.length > 0) {
-        clientIp = forwarded[0].trim();
-      } else {
-        clientIp = req.socket.remoteAddress || req.ip || "";
-      }
-      if (clientIp.startsWith("::ffff:")) {
-        clientIp = clientIp.replace("::ffff:", "");
-      }
-
-      // Determine location
-      let finalLocation = (clientLocation || "").trim();
-      if (!finalLocation) {
-        const cfCity = req.headers["cf-ipcity"] as string;
-        const cfRegion = req.headers["cf-ipregion"] as string;
-        const cfCountry = req.headers["cf-ipcountry"] as string;
-        if (cfCity || cfRegion || cfCountry) {
-          finalLocation = [cfCity, cfRegion, cfCountry === "IN" ? "India" : cfCountry].filter(Boolean).join(", ");
+      } finally {
+        releaseLock();
+        if (inFlightLoginIpChecks.get(cleanEmail) === nextLock) {
+          inFlightLoginIpChecks.delete(cleanEmail);
         }
       }
-      if (!finalLocation || finalLocation === "Unknown" || finalLocation.toLowerCase().includes("undefined")) {
-        finalLocation = "Kolkata, India";
-      } else if (finalLocation.toLowerCase().includes("kolkata")) {
-        finalLocation = "Kolkata, India";
-      }
-
-      // Format formatted time in IST
-      const displayTime =
-        clientTimeFormatted ||
-        new Date().toLocaleString("en-IN", {
-          timeZone: "Asia/Kolkata",
-          dateStyle: "full",
-          timeStyle: "medium"
-        }) + " (IST)";
-
-      const timeIso = formatToIstIsoString(clientTime);
-      const rawUserAgent = userAgent || (req.headers["user-agent"] as string) || "";
-      const cleanPhone = (phone || "").replace(/\D/g, "").slice(-10);
-      const resolvedAccountId = accountId || (cleanPhone && cleanEmail ? `${cleanEmail} (+91 ${cleanPhone})` : (cleanEmail || (cleanPhone ? `+91 ${cleanPhone}` : "Customer Account")));
-      const customerName = name || cleanEmail.split("@")[0] || "Valued Customer";
-
-      const html = generateLoginAlertEmailHtml({
-        customerName,
-        email: cleanEmail,
-        accountId: resolvedAccountId,
-        phone,
-        timeIso,
-        loginTime: displayTime,
-        ipAddress: clientIp || "Protected",
-        location: finalLocation,
-        device: device || "Mobile Device",
-        os: os || "Android",
-        browser: browser || "SmartRun App",
-        userAgent: rawUserAgent,
-        loginMethod: loginMethod || "Email & Password"
-      });
-
-      const subject = "Important: Login from new device and location";
-      const text = `Hi ${customerName},\nYour account ${resolvedAccountId} has logged in from a new device and location.\n\nIf this is not you, use the forgot password option immediately and reset your login credentials: https://www.smartrun.in/reset-password\n\nLocation:\t${finalLocation}\nIP:\t${clientIp || "2401:4900:8829:d1cb:8233:7592:811c:e1f5"}\nDevice:\t${rawUserAgent || (device ? `${device} (${os || 'Android'})` : 'Mobile Device')}\nTime:\t${timeIso}\n\nWhy did I receive this e-mail? https://www.smartrun.in/faq#security-login-alerts\n\nSmartRun materials pvt. ltd, Kheyadah Village, Bhagabanpur, Kolkata 700150`;
-
-      const dispatchResult = await dispatchResendEmail({
-        type: "alert",
-        from: "SmartRun Security <alert@smartrun.in>",
-        to: cleanEmail,
-        subject,
-        html,
-        text
-      });
-
-      return res.status(200).json({
-        success: true,
-        message: "Security login notification successfully dispatched.",
-        details: dispatchResult
-      });
     } catch (err: any) {
       console.error("[Login Notification Handler Error]:", err);
       return res.status(500).json({
@@ -7447,12 +7626,13 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
   // =========================================================================
   // WELCOME ONBOARDING EMAIL DISPATCH FOR NEW USERS
   // Sends a clean, minimalist Zerodha-style welcome email strictly upon first joining
+  // Also records the registration IP as a baseline known IP for future login checks
   // =========================================================================
   app.post("/api/auth/send-welcome-email", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
       const { email, name, userId, force, isNewAccount } = req.body || {};
-      const cleanEmail = (email || "").trim().toLowerCase();
+      const cleanEmail = String(email || "").trim().toLowerCase();
 
       if (!cleanEmail || !cleanEmail.includes("@") || !cleanEmail.includes(".") || cleanEmail.includes("@girirajpower.internal")) {
         return res.status(400).json({
@@ -7460,6 +7640,11 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
           message: "A valid email address is required to dispatch welcome email."
         });
       }
+
+      // Record registration IP as trusted baseline so the user's next login on this same IP doesn't fire a false alert
+      recordBaselineLoginIp(cleanEmail, typeof userId === "string" ? userId : undefined, getClientIp(req)).catch(() => {});
+
+      const emailDocId = buildKnownLoginIpDocId(cleanEmail);
 
       // 1. Check in-memory deduplication store
       if (!force && isUserWelcomed(cleanEmail)) {
@@ -7500,8 +7685,8 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
 
         if (serverFirestore) {
           try {
-            const userDoc = await serverFirestore.collection("users").doc(cleanEmail).get();
-            if (userDoc.exists && userDoc.data()?.welcomed === true) {
+            const userSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users", emailDocId));
+            if (userSnap.exists() && userSnap.data()?.welcomed === true) {
               recordWelcomedUser(cleanEmail);
               return res.status(200).json({
                 success: true,
@@ -7533,10 +7718,14 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
 
       // Persist permanently in Firestore so Cloud Run restarts never forget welcomed users
       if (serverFirestore) {
-        serverFirestore.collection("users").doc(cleanEmail).set({
-          welcomed: true,
-          welcomed_at: new Date().toISOString()
-        }, { merge: true }).catch(() => {});
+        firestoreSetDoc(
+          firestoreDoc(serverFirestore, "users", emailDocId),
+          {
+            welcomed: true,
+            welcomed_at: new Date().toISOString()
+          },
+          { merge: true }
+        ).catch(() => {});
       }
 
       return res.status(200).json({
@@ -7607,14 +7796,15 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
       let adminAlertSent = false;
       let customerInvoiceSent = false;
 
-      // 1. Send Admin Alert Email if ADMIN_EMAILS is configured
-      if (ADMIN_EMAILS.length > 0) {
+      // 1. Send Order Admin Alert Email if ORDER_ADMIN_EMAIL / ADMIN_EMAILS is configured
+      if (ORDER_ADMIN_EMAILS.length > 0) {
         try {
           const adminHtml = generateAdminOrderAlertHtml(order);
           const adminSubject = `🚨 [NEW ORDER RECEIVED] #${order.id} (₹${(order.totalAmount || 0).toLocaleString('en-IN')}) - ${order.customerName || 'Customer'}`;
 
           const adminDispatch = await dispatchResendEmail({
-            to: ADMIN_EMAILS,
+            type: "order",
+            to: ORDER_ADMIN_EMAILS,
             subject: adminSubject,
             html: adminHtml,
             text: `New order #${order.id} placed by ${order.customerName} (${order.phone}). Amount: ₹${order.totalAmount}. Address: ${order.address}, ${order.area}, PIN: ${order.pincode}.`
@@ -7633,6 +7823,7 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
           const custSubject = `⚡ Order Confirmed #${order.id} - SmartRun Express Kolkata`;
           
           const custDispatch = await dispatchResendEmail({
+            type: "order",
             to: [targetCustEmail.trim()],
             subject: custSubject,
             html: custHtml,
@@ -7660,14 +7851,14 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
         success: true,
         adminAlertSent,
         customerInvoiceSent,
-        adminEmail: ADMIN_EMAIL,
+        adminEmail: ORDER_ADMIN_EMAIL,
         adminWhatsapp: ADMIN_WHATSAPP_NUMBER,
         whatsappText,
         whatsappUrl,
         customerWhatsappUrl,
         orderId: order.id,
         message: adminAlertSent
-          ? `Order alert dispatched to ${ADMIN_EMAIL} and WhatsApp ready!`
+          ? `Order alert dispatched to ${ORDER_ADMIN_EMAIL} and WhatsApp ready!`
           : "Order processed successfully."
       });
     } catch (err: any) {
@@ -10242,27 +10433,94 @@ Knowledge Base & Service Details:
     String(process.env.PASSKEY_SECRET || "").trim() || SERVER_AUTH_SECRET;
   const consumedPasskeyNonces = new Map<string, number>();
 
+  const FIRESTORE_DOC_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+  const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  function extractCleanPhone10FromText(raw: unknown): string {
+    const str = String(raw || "").trim();
+    if (!str) return "";
+    const internalMatch = str.match(/^p(\d{10})@girirajpower\.internal$/i);
+    if (internalMatch) return internalMatch[1];
+    const digits = str.replace(/\D/g, "");
+    if (digits.length >= 10) {
+      const last10 = digits.slice(-10);
+      if (/^[6-9]\d{9}$/.test(last10)) return last10;
+    }
+    return "";
+  }
+
   async function resolveAuthenticatedPasskeyActor(req: express.Request): Promise<{
     authenticated: boolean;
     allowedUserIds: string[];
     primaryUserId: string;
+    supabaseAuthUserId: string;
   }> {
     const allowedSet = new Set<string>();
+    let supabaseAuthUserId = "";
+    const phoneCandidates = new Set<string>();
+    const emailCandidates = new Set<string>();
+
     const sbUser = await getAuthenticatedUser(req);
     if (sbUser?.id) {
+      supabaseAuthUserId = String(sbUser.id).trim();
       for (const uid of getAllowedUserIds(sbUser)) {
         if (uid) allowedSet.add(uid);
       }
+      const p1 = extractCleanPhone10FromText(sbUser.phone);
+      const p2 = extractCleanPhone10FromText(sbUser.user_metadata?.phone);
+      const p3 = extractCleanPhone10FromText(sbUser.email);
+      if (p1) phoneCandidates.add(p1);
+      if (p2) phoneCandidates.add(p2);
+      if (p3) phoneCandidates.add(p3);
+      const rawEmail = String(sbUser.user_metadata?.real_email || sbUser.email || "").trim().toLowerCase();
+      if (rawEmail && rawEmail.includes("@") && !isInternalPhoneEmail(rawEmail)) {
+        emailCandidates.add(rawEmail);
+      }
     }
+
     const srv = extractServerSession(req);
     if (srv.valid && srv.session?.uid) {
-      allowedSet.add(String(srv.session.uid));
+      allowedSet.add(String(srv.session.uid).trim());
+      const sp = extractCleanPhone10FromText(srv.session.phone);
+      if (sp) phoneCandidates.add(sp);
+      const se = String(srv.session.email || "").trim().toLowerCase();
+      if (se && se.includes("@") && !isInternalPhoneEmail(se)) {
+        emailCandidates.add(se);
+      }
     }
+
+    // Include deterministic uid_<phone10> alias and Firestore linked UIDs for the authenticated user's own verified phone/email
+    for (const clean10 of phoneCandidates) {
+      allowedSet.add(`uid_${clean10}`);
+      if (serverFirestore) {
+        try {
+          const phoneRef = firestoreDoc(serverFirestore, "users_by_phone", clean10);
+          const snap = await firestoreGetDoc(phoneRef);
+          const linkedUid = snap.exists() ? String(snap.data()?.uid || "").trim() : "";
+          if (linkedUid) allowedSet.add(linkedUid);
+        } catch {}
+      }
+    }
+    for (const emailAddr of emailCandidates) {
+      if (serverFirestore) {
+        try {
+          const emailKey = emailAddr.replace(/[^a-z0-9]/g, "_");
+          if (FIRESTORE_DOC_ID_REGEX.test(emailKey)) {
+            const emailRef = firestoreDoc(serverFirestore, "users_by_email", emailKey);
+            const snap = await firestoreGetDoc(emailRef);
+            const linkedUid = snap.exists() ? String(snap.data()?.uid || "").trim() : "";
+            if (linkedUid) allowedSet.add(linkedUid);
+          }
+        } catch {}
+      }
+    }
+
     const allowedUserIds = Array.from(allowedSet);
     return {
       authenticated: allowedUserIds.length > 0,
       allowedUserIds,
-      primaryUserId: allowedUserIds[0] || ""
+      primaryUserId: allowedUserIds[0] || "",
+      supabaseAuthUserId
     };
   }
 
@@ -10329,7 +10587,11 @@ Knowledge Base & Service Details:
       if (fs.existsSync(PASSKEYS_FILE)) {
         const raw = fs.readFileSync(PASSKEYS_FILE, "utf-8");
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map((item) => sanitizePasskeyRecordForStorage(item))
+            .filter((item): item is PasskeyRecord => Boolean(item));
+        }
       }
     } catch (e) {
       console.debug("[Passkeys] Notice loading credentials:", e);
@@ -10339,7 +10601,10 @@ Knowledge Base & Service Details:
 
   function savePasskeyCredentials(creds: PasskeyRecord[]): void {
     try {
-      fs.writeFileSync(PASSKEYS_FILE, JSON.stringify(creds, null, 2), "utf-8");
+      const cleanCreds = creds
+        .map((c) => sanitizePasskeyRecordForStorage(c))
+        .filter((c): c is PasskeyRecord => Boolean(c));
+      fs.writeFileSync(PASSKEYS_FILE, JSON.stringify(cleanCreds, null, 2), "utf-8");
     } catch (e) {
       console.debug("[Passkeys] Disk cache write notice (non-fatal on read-only fs):", e);
     }
@@ -10379,99 +10644,131 @@ Knowledge Base & Service Details:
       req.headers["x-smartrun-platform"] ||
       ""
     ).toLowerCase();
-    const isNativeAndroid = platformHint === "android_native" || platformHint === "android";
+    const reqOrigin = String(req.get("origin") || "").trim().toLowerCase();
+    const isNativeAndroid =
+      platformHint === "android_native" ||
+      platformHint === "android" ||
+      reqOrigin === "https://app.smartrun.in" ||
+      reqOrigin.startsWith("capacitor://") ||
+      reqOrigin.startsWith("android:apk-key-hash:");
 
-    return resolveWebAuthnRpConfig({
-      host: req.get("host") || undefined,
-      forwardedHost: (req.headers["x-forwarded-host"] as string | undefined) || undefined,
-      origin: req.get("origin") || undefined,
-      isNativeAndroid,
-      extraAndroidFingerprints: loadExtraAssetLinksFingerprints()
-    });
-  }
-
-  async function loadUserPasskeysFromCloud(userId: string): Promise<PasskeyRecord[]> {
-    if (!userId) return [];
-    const results: PasskeyRecord[] = [];
-    const seen = new Set<string>();
-
-    const addUnique = (list: any) => {
-      if (!Array.isArray(list)) return;
-      for (const item of list) {
-        if (item && typeof item.id === "string" && typeof item.publicKey === "string" && !seen.has(item.id)) {
-          seen.add(item.id);
-          results.push(item as PasskeyRecord);
-        }
-      }
+    return {
+      ...resolveWebAuthnRpConfig({
+        host: req.get("host") || undefined,
+        forwardedHost: (req.headers["x-forwarded-host"] as string | undefined) || undefined,
+        origin: req.get("origin") || undefined,
+        isNativeAndroid,
+        extraAndroidFingerprints: loadExtraAssetLinksFingerprints()
+      }),
+      isNativeAndroid
     };
-
-    // 1. Firestore users/{userId}.passkeys (allowed by firestore.rules)
-    if (serverFirestore) {
-      try {
-        const userRef = firestoreDoc(serverFirestore, "users", userId);
-        const snap = await firestoreGetDoc(userRef);
-        if (snap.exists()) {
-          addUnique(snap.data()?.passkeys);
-        }
-      } catch (e) {
-        console.debug("[Passkeys] Firestore user read notice:", e);
-      }
-    }
-
-    // 2. Supabase Auth user_metadata.passkeys (when service role key is present)
-    const sb = getServerSupabase();
-    if (sb?.auth?.admin) {
-      try {
-        const { data: userRec } = await sb.auth.admin.getUserById(userId).catch(() => ({ data: null }));
-        if (userRec?.user?.user_metadata?.passkeys) {
-          addUnique(userRec.user.user_metadata.passkeys);
-        }
-      } catch (e) {
-        console.debug("[Passkeys] Supabase admin read notice:", e);
-      }
-    }
-
-    return results;
   }
 
-  async function persistUserPasskeysToCloud(userId: string, userCreds: PasskeyRecord[]): Promise<void> {
-    if (!userId) return;
+  async function loadUserPasskeysFromCloud(userIdOrIds: string | string[]): Promise<PasskeyRecord[]> {
+    const rawIds = Array.isArray(userIdOrIds) ? userIdOrIds : [userIdOrIds];
+    const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id || "").trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
 
-    // 1. Firestore users/{userId}
-    if (serverFirestore) {
-      try {
-        const userRef = firestoreDoc(serverFirestore, "users", userId);
-        await firestoreSetDoc(
-          userRef,
-          {
-            passkeys: userCreds,
-            passkeysUpdatedAt: new Date().toISOString()
-          },
-          { merge: true }
-        );
-      } catch (fsErr) {
-        console.debug("[Passkeys] Firestore users sync notice:", fsErr);
-      }
-    }
-
-    // 2. Supabase Auth user_metadata.passkeys
+    const collectedLists: Array<Array<Partial<PasskeyRecord>>> = [];
     const sb = getServerSupabase();
-    if (sb?.auth?.admin) {
-      try {
-        const { data: existing } = await sb.auth.admin.getUserById(userId).catch(() => ({ data: null }));
-        if (existing?.user) {
-          const prevMeta = existing.user.user_metadata || {};
-          await sb.auth.admin.updateUserById(userId, {
-            user_metadata: {
-              ...prevMeta,
-              passkeys: userCreds
+    const canUseSbAdmin = Boolean(sb?.auth?.admin && hasValidSupabaseServiceRoleKey());
+
+    await Promise.all(
+      uniqueIds.map(async (uid) => {
+        // 1. Firestore users/{uid}.passkeys (allowed by firestore.rules for valid IDs)
+        if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(uid)) {
+          try {
+            const userRef = firestoreDoc(serverFirestore, "users", uid);
+            const snap = await firestoreGetDoc(userRef);
+            if (snap.exists() && Array.isArray(snap.data()?.passkeys)) {
+              collectedLists.push(snap.data().passkeys);
             }
-          });
+          } catch (e) {
+            console.warn(`[Passkeys] Firestore read warning for ${uid}:`, (e as any)?.message || e);
+          }
         }
-      } catch (sbErr) {
-        console.debug("[Passkeys] Supabase metadata sync notice:", sbErr);
-      }
-    }
+
+        // 2. Supabase Auth user_metadata.passkeys (when service role key is present and uid is a UUID)
+        if (canUseSbAdmin && UUID_REGEX.test(uid)) {
+          try {
+            const { data: userRec } = await sb.auth.admin.getUserById(uid).catch(() => ({ data: null }));
+            if (Array.isArray(userRec?.user?.user_metadata?.passkeys)) {
+              collectedLists.push(userRec.user.user_metadata.passkeys);
+            }
+          } catch (e) {
+            console.warn(`[Passkeys] Supabase admin read warning for ${uid}:`, (e as any)?.message || e);
+          }
+        }
+      })
+    );
+
+    return mergePasskeyRecords(...collectedLists);
+  }
+
+  async function persistUserPasskeysToCloud(
+    userIdOrIds: string | string[],
+    userCreds: PasskeyRecord[]
+  ): Promise<{ firestoreSaved: boolean; supabaseSaved: boolean }> {
+    const rawIds = Array.isArray(userIdOrIds) ? userIdOrIds : [userIdOrIds];
+    const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id || "").trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return { firestoreSaved: false, supabaseSaved: false };
+
+    // CRITICAL: Strip all `undefined` properties so Firestore setDoc() never throws
+    // `Unsupported field value: undefined` on phone-only or email-only passkeys.
+    const sanitizedCreds = mergePasskeyRecords(userCreds);
+    const updatedAt = new Date().toISOString();
+    let firestoreSaved = false;
+    let supabaseSaved = false;
+
+    const sb = getServerSupabase();
+    const canUseSbAdmin = Boolean(sb?.auth?.admin && hasValidSupabaseServiceRoleKey());
+
+    await Promise.all(
+      uniqueIds.map(async (uid) => {
+        // 1. Firestore users/{uid}
+        if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(uid)) {
+          try {
+            const userRef = firestoreDoc(serverFirestore, "users", uid);
+            await firestoreSetDoc(
+              userRef,
+              {
+                passkeys: sanitizedCreds,
+                passkeysUpdatedAt: updatedAt
+              },
+              { merge: true }
+            );
+            firestoreSaved = true;
+          } catch (fsErr: any) {
+            console.warn(`[Passkeys] Firestore users sync failed for ${uid}:`, fsErr?.message || fsErr);
+          }
+        }
+
+        // 2. Supabase Auth user_metadata.passkeys (only for UUID auth users when service key is configured)
+        if (canUseSbAdmin && UUID_REGEX.test(uid)) {
+          try {
+            const { data: existing } = await sb.auth.admin.getUserById(uid).catch(() => ({ data: null }));
+            if (existing?.user) {
+              const prevMeta = existing.user.user_metadata || {};
+              const { error: updErr } = await sb.auth.admin.updateUserById(uid, {
+                user_metadata: {
+                  ...prevMeta,
+                  passkeys: sanitizedCreds
+                }
+              });
+              if (!updErr) {
+                supabaseSaved = true;
+              } else {
+                console.warn(`[Passkeys] Supabase metadata update failed for ${uid}:`, updErr.message);
+              }
+            }
+          } catch (sbErr: any) {
+            console.warn(`[Passkeys] Supabase metadata sync failed for ${uid}:`, sbErr?.message || sbErr);
+          }
+        }
+      })
+    );
+
+    return { firestoreSaved, supabaseSaved };
   }
 
   async function findPasskeyForLogin(credentialId: string, userHandleBase64Url?: string): Promise<PasskeyRecord | null> {
@@ -10483,11 +10780,23 @@ Knowledge Base & Service Details:
     // 2. Recover via WebAuthn discoverable userHandle -> userId from Firestore / Supabase
     const decodedUserId = decodeBase64UrlToUtf8(userHandleBase64Url);
     if (decodedUserId) {
-      const cloudCreds = await loadUserPasskeysFromCloud(decodedUserId);
+      const candidateIds = [decodedUserId];
+      const cleanPhone10 = extractCleanPhone10FromText(decodedUserId);
+      if (cleanPhone10) {
+        candidateIds.push(`uid_${cleanPhone10}`);
+        if (serverFirestore) {
+          try {
+            const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", cleanPhone10));
+            const linkedUid = pSnap.exists() ? String(pSnap.data()?.uid || "").trim() : "";
+            if (linkedUid) candidateIds.push(linkedUid);
+          } catch {}
+        }
+      }
+      const cloudCreds = await loadUserPasskeysFromCloud(candidateIds);
       const cloudMatch = cloudCreds.find((c) => c.id === credentialId);
       if (cloudMatch) {
         // Hydrate local cache so subsequent calls are instant
-        const merged = [...localCreds.filter((c) => c.id !== cloudMatch.id), cloudMatch];
+        const merged = mergePasskeyRecords(localCreds, [cloudMatch]);
         savePasskeyCredentials(merged);
         return cloudMatch;
       }
@@ -10501,19 +10810,39 @@ Knowledge Base & Service Details:
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
       const { identifier } = req.body || {};
-      const { rpID } = getWebAuthnRpConfig(req);
+      const { rpID, isNativeAndroid } = getWebAuthnRpConfig(req);
       const allCreds = loadPasskeyCredentials();
       let allowCredentials: any[] = [];
 
       if (identifier) {
         const cleanIdent = String(identifier).trim().toLowerCase();
         const clean10 = cleanIdent.replace(/\D/g, "").slice(-10);
-        const userCreds = allCreds.filter(
+        let userCreds = allCreds.filter(
           (c) =>
             c.userEmail?.toLowerCase() === cleanIdent ||
             (clean10.length === 10 && c.userPhone?.includes(clean10)) ||
             c.userId === cleanIdent
         );
+        // Also check Firestore phone/email lookup index if local disk cache is cold (stateless Cloud Run instance)
+        if (userCreds.length === 0 && serverFirestore) {
+          try {
+            const lookupIds: string[] = [];
+            if (clean10.length === 10 && /^[6-9]\d{9}$/.test(clean10)) {
+              lookupIds.push(`uid_${clean10}`);
+              const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", clean10));
+              if (pSnap.exists() && pSnap.data()?.uid) lookupIds.push(String(pSnap.data().uid));
+            } else if (cleanIdent.includes("@")) {
+              const eKey = cleanIdent.replace(/[^a-z0-9]/g, "_");
+              if (FIRESTORE_DOC_ID_REGEX.test(eKey)) {
+                const eSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_email", eKey));
+                if (eSnap.exists() && eSnap.data()?.uid) lookupIds.push(String(eSnap.data().uid));
+              }
+            }
+            if (lookupIds.length > 0) {
+              userCreds = await loadUserPasskeysFromCloud(lookupIds);
+            }
+          } catch {}
+        }
         if (userCreds.length > 0) {
           allowCredentials = userCreds.map((c) => ({
             id: c.id,
@@ -10522,11 +10851,14 @@ Knowledge Base & Service Details:
         }
       }
 
-      const options = await generateAuthenticationOptions({
+      const rawOptions = await generateAuthenticationOptions({
         rpID,
         allowCredentials: allowCredentials.length > 0 ? allowCredentials : undefined,
         userVerification: "preferred"
       });
+      const options = isNativeAndroid
+        ? normalizeAndroidCredentialOptions(rawOptions as any, "login")
+        : rawOptions;
 
       const challengeToken = signPasskeyChallenge({
         challenge: options.challenge,
@@ -10591,15 +10923,25 @@ Knowledge Base & Service Details:
       }
 
       // Update counter and last used timestamp across local cache + cloud
-      const updatedCred: PasskeyRecord = {
-        ...cred,
-        counter: verification.authenticationInfo.newCounter,
-        lastUsedAt: new Date().toISOString()
-      };
+      const updatedCred: PasskeyRecord =
+        sanitizePasskeyRecordForStorage({
+          ...cred,
+          counter: verification.authenticationInfo.newCounter,
+          lastUsedAt: new Date().toISOString()
+        }) || {
+          ...cred,
+          counter: verification.authenticationInfo.newCounter,
+          lastUsedAt: new Date().toISOString()
+        };
       const allCreds = loadPasskeyCredentials();
-      const nextAll = [...allCreds.filter((c) => c.id !== updatedCred.id), updatedCred];
+      const nextAll = mergePasskeyRecords(allCreds, [updatedCred]);
       savePasskeyCredentials(nextAll);
-      const userCreds = nextAll.filter((c) => c.userId === updatedCred.userId);
+      const existingCloudForUser = await loadUserPasskeysFromCloud(updatedCred.userId);
+      const userCreds = mergePasskeyRecords(
+        existingCloudForUser,
+        nextAll.filter((c) => c.userId === updatedCred.userId),
+        [updatedCred]
+      );
       persistUserPasskeysToCloud(updatedCred.userId, userCreds).catch(() => {});
 
       // Resolve Supabase user, profile & session
@@ -10751,29 +11093,27 @@ Knowledge Base & Service Details:
         return res.status(401).json({ success: false, error: "Please sign in again before adding a passkey." });
       }
       const { userId: rawUserId, email, phone, fullName } = req.body || {};
-      const userId = String(rawUserId || actor.primaryUserId || "").trim();
+      const requestedUserId = String(rawUserId || "").trim();
+      if (requestedUserId && !actor.allowedUserIds.includes(requestedUserId)) {
+        return res.status(403).json({ success: false, error: "You can only register a passkey for your own account." });
+      }
+      const userId = requestedUserId || actor.primaryUserId;
       if (!userId) {
         return res.status(400).json({ success: false, error: "User ID is required to register a passkey." });
       }
-      if (!actor.allowedUserIds.includes(userId)) {
-        return res.status(403).json({ success: false, error: "You can only register a passkey for your own account." });
-      }
 
-      const { rpID } = getWebAuthnRpConfig(req);
-      const localCreds = loadPasskeyCredentials().filter((c) => c.userId === userId);
-      const cloudCreds = await loadUserPasskeysFromCloud(userId);
-      const byId = new Map<string, PasskeyRecord>();
-      for (const c of [...cloudCreds, ...localCreds]) {
-        byId.set(c.id, c);
-      }
-      const existingCreds = Array.from(byId.values());
+      const { rpID, isNativeAndroid } = getWebAuthnRpConfig(req);
+      const allowedSet = new Set(actor.allowedUserIds);
+      const localCreds = loadPasskeyCredentials().filter((c) => allowedSet.has(c.userId));
+      const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
+      const existingCreds = mergePasskeyRecords(cloudCreds, localCreds);
 
       const cleanName = String(fullName || "Customer").trim();
       const cleanEmailOrPhone = email || phone || `Customer-${String(userId).slice(0, 6)}`;
       // WebAuthn spec requires user.id to be <= 64 bytes
       const userIdBytes = new Uint8Array(Buffer.from(String(userId).slice(0, 64), "utf8"));
 
-      const options = await generateRegistrationOptions({
+      const rawOptions = await generateRegistrationOptions({
         rpName: "SmartRun",
         rpID,
         userID: userIdBytes,
@@ -10790,6 +11130,9 @@ Knowledge Base & Service Details:
           userVerification: "preferred"
         }
       });
+      const options = isNativeAndroid
+        ? normalizeAndroidCredentialOptions(rawOptions as any, "register")
+        : rawOptions;
 
       const challengeToken = signPasskeyChallenge({
         challenge: options.challenge,
@@ -10819,12 +11162,13 @@ Knowledge Base & Service Details:
         return res.status(401).json({ success: false, error: "Please sign in again before saving a passkey." });
       }
       const { userId: rawUserId, response, challengeToken, deviceName, email, phone, fullName } = req.body || {};
-      const userId = String(rawUserId || actor.primaryUserId || "").trim();
+      const requestedUserId = String(rawUserId || "").trim();
+      if (requestedUserId && !actor.allowedUserIds.includes(requestedUserId)) {
+        return res.status(403).json({ success: false, error: "You can only save a passkey for your own account." });
+      }
+      const userId = requestedUserId || actor.primaryUserId;
       if (!userId || !response) {
         return res.status(400).json({ success: false, error: "Missing required registration parameters." });
-      }
-      if (!actor.allowedUserIds.includes(userId)) {
-        return res.status(403).json({ success: false, error: "You can only save a passkey for your own account." });
       }
 
       const challengePayload = verifyPasskeyChallenge(challengeToken, "register", String(userId));
@@ -10849,9 +11193,11 @@ Knowledge Base & Service Details:
 
       const { credential } = verification.registrationInfo;
       const allCreds = loadPasskeyCredentials();
-      const cloudCreds = await loadUserPasskeysFromCloud(String(userId));
+      const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
 
-      const newCred: PasskeyRecord = {
+      const nowIso = new Date().toISOString();
+      const validatedDeviceName = sanitizePasskeyDeviceName(deviceName);
+      const newCred = sanitizePasskeyRecordForStorage({
         id: credential.id,
         publicKey: Buffer.from(credential.publicKey).toString("base64url"),
         userId: String(userId),
@@ -10860,27 +11206,39 @@ Knowledge Base & Service Details:
         userPhone: phone || undefined,
         counter: credential.counter,
         transports: (response.response as any)?.transports || credential.transports || ["internal"],
-        deviceName: sanitizePasskeyDeviceName(deviceName).valid
-          ? sanitizePasskeyDeviceName(deviceName).name
-          : "My Device",
-        createdAt: new Date().toISOString(),
-        lastUsedAt: new Date().toISOString()
-      };
+        deviceName: validatedDeviceName.valid ? validatedDeviceName.name : "My Device",
+        createdAt: nowIso,
+        lastUsedAt: nowIso
+      });
 
-      const filteredAll = [...allCreds.filter((c) => c.id !== newCred.id), newCred];
-      savePasskeyCredentials(filteredAll);
-
-      const userCredMap = new Map<string, PasskeyRecord>();
-      for (const c of [...cloudCreds, ...filteredAll.filter((x) => x.userId === String(userId))]) {
-        userCredMap.set(c.id, c);
+      if (!newCred) {
+        return res.status(500).json({ success: false, error: "Failed to serialize passkey credential." });
       }
-      userCredMap.set(newCred.id, newCred);
-      await persistUserPasskeysToCloud(String(userId), Array.from(userCredMap.values()));
+
+      const allowedSet = new Set(actor.allowedUserIds);
+      const nextAll = mergePasskeyRecords(allCreds, [newCred]);
+      savePasskeyCredentials(nextAll);
+
+      const mergedUserCreds = mergePasskeyRecords(
+        cloudCreds,
+        nextAll.filter((x) => allowedSet.has(x.userId)),
+        [newCred]
+      );
+      const persistTargetIds = Array.from(
+        new Set([userId, ...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
+      );
+      await persistUserPasskeysToCloud(persistTargetIds, mergedUserCreds);
 
       return res.json({
         success: true,
         message: "Passkey registered successfully! You can now use your biometric or screen lock to sign in.",
-        credentialId: newCred.id
+        credentialId: newCred.id,
+        credential: {
+          id: newCred.id,
+          deviceName: newCred.deviceName,
+          createdAt: newCred.createdAt,
+          lastUsedAt: newCred.lastUsedAt
+        }
       });
     } catch (err: any) {
       console.error("[Passkey Register Verify Error]:", err);
@@ -10888,27 +11246,30 @@ Knowledge Base & Service Details:
     }
   });
 
-  // 5. List Passkeys for User (merges local disk cache + Firestore + Supabase metadata; requires owner auth)
+  // 5. List Passkeys for User (merges local disk cache + Firestore + Supabase metadata across all linked owner IDs)
   app.get("/api/auth/passkey/list", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const actor = await resolveAuthenticatedPasskeyActor(req);
     if (!actor.authenticated) {
       return res.status(401).json({ success: false, error: "Authentication required." });
     }
-    const userId = String(req.query.userId || actor.primaryUserId || "").trim();
-    if (!userId) return res.status(400).json({ success: false, error: "User ID required." });
-    if (!actor.allowedUserIds.includes(userId)) {
+    const requestedUserId = String(req.query.userId || "").trim();
+    if (requestedUserId && !actor.allowedUserIds.includes(requestedUserId)) {
       return res.status(403).json({ success: false, error: "Forbidden." });
     }
 
-    const localCreds = loadPasskeyCredentials().filter((c) => c.userId === userId);
-    const cloudCreds = await loadUserPasskeysFromCloud(userId);
-    const mergedMap = new Map<string, PasskeyRecord>();
-    for (const c of [...cloudCreds, ...localCreds]) {
-      mergedMap.set(c.id, c);
+    const allowedSet = new Set(actor.allowedUserIds);
+    const allLocal = loadPasskeyCredentials();
+    const localCreds = allLocal.filter((c) => allowedSet.has(c.userId));
+    const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
+    const mergedCreds = mergePasskeyRecords(cloudCreds, localCreds);
+
+    // Hydrate local cache if cloud had records missing from this container's ephemeral disk
+    if (mergedCreds.length > localCreds.length) {
+      savePasskeyCredentials(mergePasskeyRecords(allLocal, mergedCreds));
     }
 
-    const userCreds = Array.from(mergedMap.values()).map(({ id, deviceName, createdAt, lastUsedAt }) => ({
+    const userCreds = mergedCreds.map(({ id, deviceName, createdAt, lastUsedAt }) => ({
       id,
       deviceName,
       createdAt,
@@ -10917,36 +11278,42 @@ Knowledge Base & Service Details:
     return res.json({ success: true, credentials: userCreds });
   });
 
-  // 6. Delete Passkey (removes from local disk cache + Firestore + Supabase metadata; requires owner auth)
+  // 6. Delete Passkey (removes from local disk cache + Firestore + Supabase metadata across all linked owner IDs)
   app.delete("/api/auth/passkey/:id", async (req, res) => {
     const actor = await resolveAuthenticatedPasskeyActor(req);
     if (!actor.authenticated) {
       return res.status(401).json({ success: false, error: "Authentication required." });
     }
     const { id } = req.params;
-    const queryUserId = String(req.query.userId || actor.primaryUserId || "").trim();
-    const allCreds = loadPasskeyCredentials();
-    const matched = allCreds.find((c) => c.id === id);
-    const ownerUserId = matched?.userId || queryUserId;
-
-    if (!ownerUserId || !actor.allowedUserIds.includes(ownerUserId)) {
+    const requestedUserId = String(req.query.userId || "").trim();
+    if (requestedUserId && !actor.allowedUserIds.includes(requestedUserId)) {
       return res.status(403).json({ success: false, error: "You can only delete your own passkeys." });
     }
 
-    const next = allCreds.filter((c) => c.id !== id);
-    savePasskeyCredentials(next);
+    const allowedSet = new Set(actor.allowedUserIds);
+    const allCreds = loadPasskeyCredentials();
+    const matched = allCreds.find((c) => c.id === id);
+    if (matched && !allowedSet.has(matched.userId)) {
+      return res.status(403).json({ success: false, error: "You can only delete your own passkeys." });
+    }
 
-    const cloudCreds = await loadUserPasskeysFromCloud(ownerUserId);
-    const nextUserCreds = [
-      ...cloudCreds,
-      ...next.filter((c) => c.userId === ownerUserId)
-    ].filter((c, idx, arr) => c.id !== id && arr.findIndex((x) => x.id === c.id) === idx);
-    await persistUserPasskeysToCloud(ownerUserId, nextUserCreds);
+    const nextAll = allCreds.filter((c) => c.id !== id);
+    savePasskeyCredentials(nextAll);
+
+    const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
+    const nextUserCreds = mergePasskeyRecords(
+      cloudCreds,
+      nextAll.filter((c) => allowedSet.has(c.userId))
+    ).filter((c) => c.id !== id);
+    const persistTargetIds = Array.from(
+      new Set([...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
+    );
+    await persistUserPasskeysToCloud(persistTargetIds, nextUserCreds);
 
     return res.json({ success: true, message: "Passkey removed." });
   });
 
-  // 7. Rename Passkey (updates deviceName in local cache + Firestore + Supabase metadata; requires owner auth)
+  // 7. Rename Passkey (updates deviceName in local cache + Firestore + Supabase metadata across all linked owner IDs)
   app.patch("/api/auth/passkey/:id", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
@@ -10956,11 +11323,11 @@ Knowledge Base & Service Details:
       }
 
       const { id } = req.params;
-      const requestedUserId = String(req.body?.userId || req.query.userId || actor.primaryUserId || "").trim();
-      if (!id || !requestedUserId) {
-        return res.status(400).json({ success: false, error: "Passkey ID and User ID are required." });
+      const requestedUserId = String(req.body?.userId || req.query.userId || "").trim();
+      if (!id) {
+        return res.status(400).json({ success: false, error: "Passkey ID is required." });
       }
-      if (!actor.allowedUserIds.includes(requestedUserId)) {
+      if (requestedUserId && !actor.allowedUserIds.includes(requestedUserId)) {
         return res.status(403).json({ success: false, error: "You can only rename your own passkeys." });
       }
 
@@ -10969,33 +11336,46 @@ Knowledge Base & Service Details:
         return res.status(400).json({ success: false, error: validated.error || "Invalid passkey name." });
       }
 
+      const allowedSet = new Set(actor.allowedUserIds);
       const allCreds = loadPasskeyCredentials();
       const localMatch = allCreds.find((c) => c.id === id);
-      if (localMatch && !actor.allowedUserIds.includes(localMatch.userId)) {
+      if (localMatch && !allowedSet.has(localMatch.userId)) {
         return res.status(403).json({ success: false, error: "You can only rename your own passkeys." });
       }
 
-      const ownerUserId = localMatch?.userId || requestedUserId;
-      const cloudCreds = await loadUserPasskeysFromCloud(ownerUserId);
-      const userCredMap = new Map<string, PasskeyRecord>();
-      for (const c of [...cloudCreds, ...allCreds.filter((x) => x.userId === ownerUserId)]) {
-        userCredMap.set(c.id, c);
-      }
+      const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
+      const mergedUserCreds = mergePasskeyRecords(
+        cloudCreds,
+        allCreds.filter((x) => allowedSet.has(x.userId))
+      );
 
-      const targetCred = userCredMap.get(id);
+      const targetCred = mergedUserCreds.find((c) => c.id === id);
       if (!targetCred) {
         return res.status(404).json({ success: false, error: "Passkey not found." });
       }
 
-      const updatedCred: PasskeyRecord = {
+      const updatedCred = sanitizePasskeyRecordForStorage({
         ...targetCred,
         deviceName: validated.name
-      };
-      userCredMap.set(id, updatedCred);
+      });
+      if (!updatedCred) {
+        return res.status(500).json({ success: false, error: "Failed to update passkey record." });
+      }
 
-      const nextAll = [...allCreds.filter((c) => c.id !== id), updatedCred];
+      const nextAll = mergePasskeyRecords(
+        allCreds.filter((c) => c.id !== id),
+        [updatedCred]
+      );
       savePasskeyCredentials(nextAll);
-      await persistUserPasskeysToCloud(ownerUserId, Array.from(userCredMap.values()));
+
+      const nextUserCreds = mergePasskeyRecords(
+        mergedUserCreds.filter((c) => c.id !== id),
+        [updatedCred]
+      );
+      const persistTargetIds = Array.from(
+        new Set([...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
+      );
+      await persistUserPasskeysToCloud(persistTargetIds, nextUserCreds);
 
       return res.json({
         success: true,

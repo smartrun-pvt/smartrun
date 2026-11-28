@@ -71,6 +71,8 @@ import {
   DEFAULT_VISIBLE_RECAPTCHA_CONTAINER_ID,
   shouldEscalateToVisibleRecaptcha,
   canSubmitWithVisibleRecaptcha,
+  detectMobileKeyboardOpen,
+  shouldHideAndroidKeyboardExtras,
   type RecaptchaDisplayMode,
   type RecaptchaWidgetStatus
 } from '../utils/firebaseAuthDomain';
@@ -148,6 +150,7 @@ const getPostAuthRedirect = (): string => {
 
 export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
   const navigate = useNavigate();
+  const isAndroidApp = isAndroidAppEnvironment();
   const isNativeApp = isNativePhoneApp();
 
   // Active step: 'primary' | 'onboarding_phone' | 'onboarding_email' | 'forgot'
@@ -259,15 +262,74 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
 
   // Track whether mobile virtual keyboard is active to keep logo and inputs in view
   const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
+  const baselineViewportHeightRef = useRef<number>(
+    typeof window !== 'undefined' ? window.innerHeight : 0
+  );
+  const lastViewportWidthRef = useRef<number>(
+    typeof window !== 'undefined' ? window.innerWidth : 0
+  );
+  const isInputFocusedRef = useRef(false);
+  const hadViewportShrinkRef = useRef(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
+    const getCurrentHeight = () => {
+      const innerH = window.innerHeight || 0;
+      const vvH = window.visualViewport?.height || innerH;
+      return Math.min(innerH, vvH);
+    };
+
+    baselineViewportHeightRef.current = Math.max(
+      baselineViewportHeightRef.current,
+      getCurrentHeight()
+    );
+    lastViewportWidthRef.current = window.innerWidth;
+
     const checkViewport = () => {
-      if (window.visualViewport) {
-        const isShrunk = window.visualViewport.height < window.innerHeight * 0.78;
-        setIsKeyboardOpen(isShrunk);
+      const width = window.innerWidth;
+      const innerH = window.innerHeight;
+      const vvH = window.visualViewport?.height ?? innerH;
+      const currentHeight = Math.min(innerH, vvH);
+
+      // Reset baseline on orientation change
+      if (Math.abs(width - lastViewportWidthRef.current) > 80) {
+        lastViewportWidthRef.current = width;
+        baselineViewportHeightRef.current = currentHeight;
+        hadViewportShrinkRef.current = false;
+      } else if (currentHeight > baselineViewportHeightRef.current) {
+        baselineViewportHeightRef.current = currentHeight;
       }
+
+      const baseline = baselineViewportHeightRef.current;
+      const heightDrop = baseline - currentHeight;
+      const isViewportShrunk =
+        width < 640 && baseline > 0 && (heightDrop >= 120 || currentHeight < baseline * 0.82);
+
+      if (isViewportShrunk) {
+        hadViewportShrinkRef.current = true;
+        setIsKeyboardOpen(true);
+        return;
+      }
+
+      // If viewport previously shrank for Android adjustResize keyboard and just expanded back
+      // (e.g. user pressed system keyboard-dismiss button), close keyboard state immediately.
+      if (hadViewportShrinkRef.current) {
+        hadViewportShrinkRef.current = false;
+        isInputFocusedRef.current = false;
+        setIsKeyboardOpen(false);
+        return;
+      }
+
+      setIsKeyboardOpen(
+        detectMobileKeyboardOpen({
+          viewportWidth: width,
+          windowInnerHeight: innerH,
+          visualViewportHeight: vvH,
+          baselineHeight: baseline,
+          isInputFocused: isInputFocusedRef.current,
+        })
+      );
     };
 
     if (window.visualViewport) {
@@ -722,14 +784,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       // Cancel any pending conditional WebAuthn autofill before starting explicit passkey sign-in
       cancelPasskeyCeremony();
 
-      // 1. Fetch passkey login options
+      // 1. Fetch passkey login options (send platform in JSON body to avoid cross-origin custom-header CORS blocks on Android WebView)
       const trimmedIdentifier = identifier.trim();
       const res = await fetch(apiUrl('/api/auth/passkey/login-options'), {
         method: 'POST',
-        credentials: 'include',
+        credentials: isNativeApp ? 'omit' : 'include',
         headers: {
-          'Content-Type': 'application/json',
-          'x-smartrun-platform': platformTag
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           identifier: trimmedIdentifier || undefined,
@@ -761,10 +822,9 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       // 3. Verify passkey on server
       const verifyRes = await fetch(apiUrl('/api/auth/passkey/login-verify'), {
         method: 'POST',
-        credentials: 'include',
+        credentials: isNativeApp ? 'omit' : 'include',
         headers: {
-          'Content-Type': 'application/json',
-          'x-smartrun-platform': platformTag
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           response: authResp,
@@ -939,6 +999,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
 
     let keepLoadingForAutoVerify = false;
     let codeDispatchedOrSettled = false;
+    let autoFilledInAttempt = false;
 
     clearSlowSendTimer();
     if (isCapacitorNative) {
@@ -960,6 +1021,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         recaptchaMode: effectiveCaptchaMode,
         onAutoFillOtp: (autoCode) => {
           codeDispatchedOrSettled = true;
+          autoFilledInAttempt = true;
           clearSlowSendTimer();
           if (hasCompletedPhoneAuthRef.current) return;
           setInfoMessage(null);
@@ -970,7 +1032,10 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         onNativeVerificationCompleted: async (nativeResult) => {
           codeDispatchedOrSettled = true;
           clearSlowSendTimer();
-          if (hasCompletedPhoneAuthRef.current || isVerifyingOtpRef.current) return;
+          if (hasCompletedPhoneAuthRef.current) return;
+          // Never drop a successful native auto-verification even if a manual/autofill verify
+          // started concurrently; only suppress concurrent error overwrite.
+          if (!nativeResult.success && isVerifyingOtpRef.current) return;
           isVerifyingOtpRef.current = true;
           setIsLoading(true);
           try {
@@ -1031,7 +1096,9 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         setShowSecondField(true);
         setOtpCooldown(OTP_RESEND_COOLDOWN_SECONDS);
         setInfoMessage(null);
-        setOtpCode('');
+        if (!autoFilledInAttempt) {
+          setOtpCode('');
+        }
         setCaptchaStatus('idle');
       }
     } catch (err: unknown) {
@@ -1690,8 +1757,22 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     );
   }
 
+  const hideAndroidKeyboardExtras = shouldHideAndroidKeyboardExtras({
+    isAndroidApp,
+    isKeyboardOpen,
+    authStep,
+  });
+
   return (
-    <div className="min-h-[100dvh] bg-[linear-gradient(135deg,#ffcc00_0%,#ffcc00_50%,#f8fafc_50%,#f8fafc_100%)] flex flex-col items-center relative overflow-x-hidden overflow-y-auto overscroll-contain">
+    <div
+      data-android-app={isAndroidApp ? 'true' : 'false'}
+      data-keyboard-open={isKeyboardOpen ? 'true' : 'false'}
+      className={
+        isAndroidApp
+          ? 'h-[100dvh] bg-[#ffcc00] flex flex-col items-center justify-end relative overflow-hidden overscroll-none'
+          : 'min-h-[100dvh] bg-[linear-gradient(135deg,#ffcc00_0%,#ffcc00_50%,#f8fafc_50%,#f8fafc_100%)] flex flex-col items-center relative overflow-x-hidden overflow-y-auto overscroll-contain'
+      }
+    >
       <SEOHead
         title="Sign In / Register | SmartRun Express Electricals"
         description="Sign in to your SmartRun account with mobile OTP, email, or Google to track express delivery orders, manage addresses, and access wholesale pricing."
@@ -1726,15 +1807,23 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       </div>
 
       {/* Hero Section Background: Instant Native Animated SmartRun Hero (#ffcc00 box, #c1ff72 echo, black bounce wordmark) */}
-      <LoginHeroBanner isKeyboardOpen={isKeyboardOpen} />
+      <LoginHeroBanner isKeyboardOpen={isKeyboardOpen} isAndroidApp={isAndroidApp} />
 
       {/* Main Login Container */}
       <div
-        className={`relative z-10 w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] flex-none flex flex-col justify-start bg-white rounded-t-[28px] sm:rounded-[28px] -mt-5 sm:-mt-5 mb-0 sm:mb-6 xl:mb-8 border-t sm:border border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] sm:shadow-[0_14px_40px_-12px_rgba(15,23,42,0.14)] px-6 sm:px-7 xl:px-8 transition-all duration-300 ${
-          isKeyboardOpen
-            ? 'space-y-2 pt-4 pb-3.5'
-            : 'space-y-3 sm:space-y-3.5 xl:space-y-4 pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)] sm:py-6 xl:py-7'
-        }`}
+        className={
+          isAndroidApp
+            ? `relative z-10 mt-auto w-full max-w-none flex-none flex flex-col justify-start bg-white rounded-t-[28px] mb-0 border-t border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] px-6 max-h-[calc(100dvh-185px)] overflow-y-auto transition-all duration-200 ${
+                isKeyboardOpen
+                  ? 'space-y-2 pt-4 pb-3.5'
+                  : 'space-y-3 pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)]'
+              }`
+            : `relative z-10 w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] flex-none flex flex-col justify-start bg-white rounded-t-[28px] sm:rounded-[28px] -mt-5 sm:-mt-5 mb-0 sm:mb-6 xl:mb-8 border-t sm:border border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] sm:shadow-[0_14px_40px_-12px_rgba(15,23,42,0.14)] px-6 sm:px-7 xl:px-8 transition-all duration-300 ${
+                isKeyboardOpen
+                  ? 'space-y-2 pt-4 pb-3.5'
+                  : 'space-y-3 sm:space-y-3.5 xl:space-y-4 pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)] sm:py-6 xl:py-7'
+              }`
+        }
       >
 
         {/* Onboarding Subtitle */}
@@ -1794,13 +1883,19 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                     placeholder="10-digit mobile number or email"
                     value={identifier}
                     onFocus={(e) => {
+                      isInputFocusedRef.current = true;
                       if (window.innerWidth < 640) setIsKeyboardOpen(true);
-                      e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+                      if (!isAndroidApp) {
+                        e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+                      }
                     }}
                     onBlur={() => {
                       setTimeout(() => {
                         if (document.activeElement?.tagName !== 'INPUT') {
-                          setIsKeyboardOpen(false);
+                          isInputFocusedRef.current = false;
+                          if (!hadViewportShrinkRef.current) {
+                            setIsKeyboardOpen(false);
+                          }
                         }
                       }, 200);
                     }}
@@ -1916,13 +2011,19 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                         placeholder="Enter 6-digit OTP"
                         value={otpCode}
                         onFocus={(e) => {
+                          isInputFocusedRef.current = true;
                           if (window.innerWidth < 640) setIsKeyboardOpen(true);
-                          e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+                          if (!isAndroidApp) {
+                            e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+                          }
                         }}
                         onBlur={() => {
                           setTimeout(() => {
                             if (document.activeElement?.tagName !== 'INPUT') {
-                              setIsKeyboardOpen(false);
+                              isInputFocusedRef.current = false;
+                              if (!hadViewportShrinkRef.current) {
+                                setIsKeyboardOpen(false);
+                              }
                             }
                           }, 200);
                         }}
@@ -2010,13 +2111,19 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                         placeholder="••••••••"
                         value={password}
                         onFocus={(e) => {
+                          isInputFocusedRef.current = true;
                           if (window.innerWidth < 640) setIsKeyboardOpen(true);
-                          e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+                          if (!isAndroidApp) {
+                            e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+                          }
                         }}
                         onBlur={() => {
                           setTimeout(() => {
                             if (document.activeElement?.tagName !== 'INPUT') {
-                              setIsKeyboardOpen(false);
+                              isInputFocusedRef.current = false;
+                              if (!hadViewportShrinkRef.current) {
+                                setIsKeyboardOpen(false);
+                              }
                             }
                           }, 200);
                         }}
@@ -2085,7 +2192,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                       !showSecondField ? (
                         'Get OTP'
                       ) : (
-                        'Verify OTP & Continue'
+                        'Verify Otp'
                       )
                     ) : (
                       'Sign In'
@@ -2198,64 +2305,69 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
               </button>
             </form>
 
-            {/* DIVIDER: "Or continue with" in middle with compact small lines on both sides */}
-            <div className="flex items-center justify-center my-2 gap-2.5">
-              <div className="w-10 sm:w-14 h-[1px] bg-slate-200" />
-              <span className="text-xs text-slate-400 font-medium whitespace-nowrap select-none">
-                Or continue with
-              </span>
-              <div className="w-10 sm:w-14 h-[1px] bg-slate-200" />
-            </div>
-
-            {/* GOOGLE & PASSKEY AUTH BUTTONS (SAME ROW, SMALL & EQUAL) */}
-            <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
-              {/* GOOGLE BUTTON */}
-              <button
-                type="button"
-                onClick={handleGoogleSignIn}
-                disabled={isAnyLoading}
-                className="group w-full py-2.5 px-3 rounded-2xl border border-slate-300 hover:border-slate-400/80 hover:bg-slate-50/90 text-slate-800 hover:text-slate-950 font-bold text-xs sm:text-sm transition-[transform,background-color,border-color,color,box-shadow,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] flex items-center justify-center gap-2 bg-white cursor-pointer hover:-translate-y-[1.5px] hover:shadow-[0_8px_18px_-8px_rgba(15,23,42,0.18)] active:translate-y-0 active:scale-[0.96] active:shadow-none disabled:opacity-50 disabled:pointer-events-none shadow-2xs touch-manipulation will-change-transform"
-              >
-                {isGoogleLoading ? (
-                  <span className="flex items-center gap-1.5 text-xs text-slate-600">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600" />
-                    <span>Connecting...</span>
+            {!hideAndroidKeyboardExtras && (
+              <>
+                {/* DIVIDER: "Or continue with" in middle with compact small lines on both sides */}
+                <div className="flex items-center justify-center my-2 gap-2.5">
+                  <div className="w-10 sm:w-14 h-[1px] bg-slate-200" />
+                  <span className="text-xs text-slate-400 font-medium whitespace-nowrap select-none">
+                    Or continue with
                   </span>
-                ) : (
-                  <>
-                    <svg className="w-4 h-4 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-110" viewBox="0 0 24 24">
-                      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-                      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-                      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
-                      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
-                    </svg>
-                    <span>Google</span>
-                  </>
-                )}
-              </button>
+                  <div className="w-10 sm:w-14 h-[1px] bg-slate-200" />
+                </div>
 
-              {/* PASSKEY BUTTON */}
-              <button
-                type="button"
-                onClick={handlePasskeySignIn}
-                disabled={isAnyLoading}
-                className="group w-full py-2.5 px-3 rounded-2xl border border-slate-300 hover:border-indigo-300 hover:bg-indigo-50/40 text-slate-800 hover:text-slate-950 font-bold text-xs sm:text-sm transition-[transform,background-color,border-color,color,box-shadow,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] flex items-center justify-center gap-2 bg-white cursor-pointer hover:-translate-y-[1.5px] hover:shadow-[0_8px_18px_-8px_rgba(79,70,229,0.22)] active:translate-y-0 active:scale-[0.96] active:shadow-none disabled:opacity-50 disabled:pointer-events-none shadow-2xs touch-manipulation will-change-transform"
-              >
-                {isPasskeyLoading ? (
-                  <span className="flex items-center gap-1.5 text-xs text-slate-600">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
-                    <span>Connecting...</span>
-                  </span>
-                ) : (
-                  <>
-                    <Fingerprint className="w-4 h-4 text-indigo-600 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-110" />
-                    <span>Passkey</span>
-                  </>
-                )}
-              </button>
-            </div>
+                {/* GOOGLE & PASSKEY AUTH BUTTONS (SAME ROW, SMALL & EQUAL) */}
+                <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+                  {/* GOOGLE BUTTON */}
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={isAnyLoading}
+                    className="group w-full py-2.5 px-3 rounded-2xl border border-slate-300 hover:border-slate-400/80 hover:bg-slate-50/90 text-slate-800 hover:text-slate-950 font-bold text-xs sm:text-sm transition-[transform,background-color,border-color,color,box-shadow,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] flex items-center justify-center gap-2 bg-white cursor-pointer hover:-translate-y-[1.5px] hover:shadow-[0_8px_18px_-8px_rgba(15,23,42,0.18)] active:translate-y-0 active:scale-[0.96] active:shadow-none disabled:opacity-50 disabled:pointer-events-none shadow-2xs touch-manipulation will-change-transform"
+                  >
+                    {isGoogleLoading ? (
+                      <span className="flex items-center gap-1.5 text-xs text-slate-600">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600" />
+                        <span>Connecting...</span>
+                      </span>
+                    ) : (
+                      <>
+                        <svg className="w-4 h-4 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-110" viewBox="0 0 24 24">
+                          <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                          <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                          <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+                          <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+                        </svg>
+                        <span>Google</span>
+                      </>
+                    )}
+                  </button>
+
+                  {/* PASSKEY BUTTON */}
+                  <button
+                    type="button"
+                    onClick={handlePasskeySignIn}
+                    disabled={isAnyLoading}
+                    className="group w-full py-2.5 px-3 rounded-2xl border border-slate-300 hover:border-indigo-300 hover:bg-indigo-50/40 text-slate-800 hover:text-slate-950 font-bold text-xs sm:text-sm transition-[transform,background-color,border-color,color,box-shadow,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] flex items-center justify-center gap-2 bg-white cursor-pointer hover:-translate-y-[1.5px] hover:shadow-[0_8px_18px_-8px_rgba(79,70,229,0.22)] active:translate-y-0 active:scale-[0.96] active:shadow-none disabled:opacity-50 disabled:pointer-events-none shadow-2xs touch-manipulation will-change-transform"
+                  >
+                    {isPasskeyLoading ? (
+                      <span className="flex items-center gap-1.5 text-xs text-slate-600">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                        <span>Connecting...</span>
+                      </span>
+                    ) : (
+                      <>
+                        <Fingerprint className="w-4 h-4 text-indigo-600 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-110" />
+                        <span>Passkey</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </>
+            )}
 
             {/* USER CONSENT & PRIVACY AGREEMENT */}
+            {(!hideAndroidKeyboardExtras || !termsAgreed) && (
             <div className="mt-3.5 w-full flex justify-center">
               <label
                 htmlFor="terms-agreed-tick"
@@ -2303,6 +2415,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 </span>
               </label>
             </div>
+            )}
           </div>
         )}
 

@@ -25,6 +25,12 @@ import {
   resolveRecaptchaContainerId,
   shouldEscalateToVisibleRecaptcha,
   canSubmitWithVisibleRecaptcha,
+  parseTimestampMs,
+  isRecentFirebasePhoneProofValid,
+  isFreshFirebaseUserForOtpFlow,
+  resolveVerifyOtpStrategy,
+  detectMobileKeyboardOpen,
+  shouldHideAndroidKeyboardExtras,
 } from './firebaseAuthDomain';
 import { extractOtpDigits } from './otpAutofill';
 import { resolveWebAuthnRpConfig } from './passkeyHelper';
@@ -382,3 +388,200 @@ test('Firebase web reCAPTCHA policy: isolated containers, visible gating, and in
     false
   );
 });
+
+test('OTP proof freshness and fresh-user checks prevent false session-expired errors without reusing stale sessions', () => {
+  const now = 1_760_000_000_000;
+
+  // Timestamp parser supports ms, Unix seconds (JWT auth_time), and RFC/ISO strings
+  assert.equal(parseTimestampMs(now), now);
+  assert.equal(parseTimestampMs(1_760_000_000), now);
+  assert.equal(parseTimestampMs('1760000000'), now);
+  assert.equal(parseTimestampMs(new Date(now).toISOString()), now);
+  assert.equal(parseTimestampMs('invalid-date'), null);
+  assert.equal(parseTimestampMs(null), null);
+
+  // Valid cached Firebase proof for same phone within TTL succeeds
+  assert.equal(
+    isRecentFirebasePhoneProofValid(
+      { phone: '+919876543210', verifiedAt: now - 5_000, firebaseIdToken: 'tok' },
+      '9876543210',
+      now
+    ),
+    true
+  );
+  // Different phone is strictly rejected
+  assert.equal(
+    isRecentFirebasePhoneProofValid(
+      { phone: '+919876543210', verifiedAt: now - 5_000, firebaseIdToken: 'tok' },
+      '+919876543211',
+      now
+    ),
+    false
+  );
+  // Expired proof (> 5 min) is rejected
+  assert.equal(
+    isRecentFirebasePhoneProofValid(
+      { phone: '+919876543210', verifiedAt: now - 6 * 60 * 1000, firebaseIdToken: 'tok' },
+      '+919876543210',
+      now
+    ),
+    false
+  );
+
+  // Fresh Firebase user authenticated during active OTP flow is accepted
+  assert.equal(
+    isFreshFirebaseUserForOtpFlow({
+      userPhone: '+919876543210',
+      targetPhone: '9876543210',
+      lastSignInTime: new Date(now - 2_000).toUTCString(),
+      flowStartedAtMs: now - 10_000,
+      nowMs: now,
+    }),
+    true
+  );
+  // Stale Firebase user from an earlier session (before flow started) is rejected
+  assert.equal(
+    isFreshFirebaseUserForOtpFlow({
+      userPhone: '+919876543210',
+      targetPhone: '9876543210',
+      lastSignInTime: new Date(now - 120_000).toUTCString(),
+      flowStartedAtMs: now - 10_000,
+      nowMs: now,
+    }),
+    false
+  );
+  // Mismatched phone is rejected even if freshly signed in
+  assert.equal(
+    isFreshFirebaseUserForOtpFlow({
+      userPhone: '+919876543219',
+      targetPhone: '9876543210',
+      lastSignInTime: now - 1_000,
+      flowStartedAtMs: now - 10_000,
+      nowMs: now,
+    }),
+    false
+  );
+});
+
+test('resolveVerifyOtpStrategy prioritizes in-flight native, cached proof, active sessions, and persisted web verificationId', () => {
+  assert.equal(
+    resolveVerifyOtpStrategy({
+      hasInFlightNative: true,
+      hasValidCachedProof: true,
+      hasNativeVerificationId: true,
+      hasWebConfirmationResult: false,
+      hasWebVerificationId: false,
+      hasFreshCurrentUser: false,
+    }),
+    'in_flight_native'
+  );
+  assert.equal(
+    resolveVerifyOtpStrategy({
+      hasInFlightNative: false,
+      hasValidCachedProof: true,
+      hasNativeVerificationId: false,
+      hasWebConfirmationResult: false,
+      hasWebVerificationId: false,
+      hasFreshCurrentUser: false,
+    }),
+    'cached_proof'
+  );
+  assert.equal(
+    resolveVerifyOtpStrategy({
+      hasInFlightNative: false,
+      hasValidCachedProof: false,
+      hasNativeVerificationId: false,
+      hasWebConfirmationResult: false,
+      hasWebVerificationId: true,
+      hasFreshCurrentUser: false,
+    }),
+    'web_verification_id'
+  );
+  assert.equal(
+    resolveVerifyOtpStrategy({
+      hasInFlightNative: false,
+      hasValidCachedProof: false,
+      hasNativeVerificationId: false,
+      hasWebConfirmationResult: false,
+      hasWebVerificationId: false,
+      hasFreshCurrentUser: true,
+    }),
+    'fresh_current_user'
+  );
+  assert.equal(
+    resolveVerifyOtpStrategy({
+      hasInFlightNative: false,
+      hasValidCachedProof: false,
+      hasNativeVerificationId: false,
+      hasWebConfirmationResult: false,
+      hasWebVerificationId: false,
+      hasFreshCurrentUser: false,
+    }),
+    'expired'
+  );
+});
+
+test('detectMobileKeyboardOpen handles Android WebView adjustResize and shouldHideAndroidKeyboardExtras stays Android-only', () => {
+  // Android adjustResize shrinks BOTH window.innerHeight and visualViewport.height together
+  assert.equal(
+    detectMobileKeyboardOpen({
+      viewportWidth: 390,
+      windowInnerHeight: 520,
+      visualViewportHeight: 520,
+      baselineHeight: 844,
+      isInputFocused: true,
+    }),
+    true
+  );
+  // Keyboard closed back to full baseline height without input focus
+  assert.equal(
+    detectMobileKeyboardOpen({
+      viewportWidth: 390,
+      windowInnerHeight: 844,
+      visualViewportHeight: 844,
+      baselineHeight: 844,
+      isInputFocused: false,
+    }),
+    false
+  );
+  // Desktop viewports (>= 640px) never treat layout as mobile soft keyboard
+  assert.equal(
+    detectMobileKeyboardOpen({
+      viewportWidth: 1024,
+      windowInnerHeight: 500,
+      visualViewportHeight: 500,
+      baselineHeight: 900,
+      isInputFocused: true,
+    }),
+    false
+  );
+
+  // Android app hides Google/Passkey when keyboard is open on primary step
+  assert.equal(
+    shouldHideAndroidKeyboardExtras({
+      isAndroidApp: true,
+      isKeyboardOpen: true,
+      authStep: 'primary',
+    }),
+    true
+  );
+  // Web browser never hides Google/Passkey even when mobile keyboard is open
+  assert.equal(
+    shouldHideAndroidKeyboardExtras({
+      isAndroidApp: false,
+      isKeyboardOpen: true,
+      authStep: 'primary',
+    }),
+    false
+  );
+  // Android app shows Google/Passkey when keyboard is closed
+  assert.equal(
+    shouldHideAndroidKeyboardExtras({
+      isAndroidApp: true,
+      isKeyboardOpen: false,
+      authStep: 'primary',
+    }),
+    false
+  );
+});
+

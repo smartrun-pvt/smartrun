@@ -48,7 +48,7 @@ export async function getEmailServiceStatus(): Promise<EmailServiceStatus> {
         officialEmail: 'orders@oieldiakir.resend.app',
         resendInboundEmail: 'orders@oieldiakir.resend.app',
         resendInboundDomain: 'oieldiakir.resend.app',
-        adminEmails: ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'],
+        adminEmails: [],
         service: 'Resend'
       };
     }
@@ -61,7 +61,7 @@ export async function getEmailServiceStatus(): Promise<EmailServiceStatus> {
       officialEmail: 'orders@oieldiakir.resend.app',
       resendInboundEmail: 'orders@oieldiakir.resend.app',
       resendInboundDomain: 'oieldiakir.resend.app',
-      adminEmails: ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'],
+      adminEmails: [],
       service: 'Resend'
     };
   }

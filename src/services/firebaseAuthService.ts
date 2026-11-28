@@ -3,6 +3,8 @@ import {
   getAuth,
   RecaptchaVerifier,
   signInWithPhoneNumber,
+  PhoneAuthProvider,
+  signInWithCredential,
   ConfirmationResult,
   signOut as firebaseSignOut,
   User as FirebaseUser
@@ -38,6 +40,9 @@ import {
   DEFAULT_INVISIBLE_RECAPTCHA_CONTAINER_ID,
   DEFAULT_VISIBLE_RECAPTCHA_CONTAINER_ID,
   resolveRecaptchaContainerId,
+  isRecentFirebasePhoneProofValid,
+  isFreshFirebaseUserForOtpFlow,
+  resolveVerifyOtpStrategy,
   type RecaptchaDisplayMode,
   type RecaptchaWidgetStatus
 } from '../utils/firebaseAuthDomain';
@@ -82,6 +87,8 @@ function getFallbackFirebaseAuth(): ReturnType<typeof getAuth> {
 
 // Global reference to active ConfirmationResult for multi-step verification
 let activeConfirmationResult: ConfirmationResult | null = null;
+let activeWebVerificationId: string | null = null;
+let activeWebAuthInstanceKind: 'primary' | 'fallback' = 'primary';
 let activeRecaptchaVerifier: RecaptchaVerifier | null = null;
 let activeRecaptchaAuthInstance: ReturnType<typeof getAuth> | null = null;
 let activeRecaptchaRenderPromise: Promise<number> | null = null;
@@ -92,12 +99,24 @@ let activeRecaptchaVerified = false;
 let recaptchaSlotSeq = 0;
 let recaptchaRenderSeq = 0;
 let activeSendRequestSeq = 0;
+let activeOtpFlowStartedAt = 0;
 let lastSentPhoneNumber: string | null = null;
 let activeNativeVerificationId: string | null = null;
 let activeNativeCompletedSub: { remove?: () => Promise<void> | void } | null = null;
 let activeNativeCodeSentSub: { remove?: () => Promise<void> | void } | null = null;
 let activeNativeFailedSub: { remove?: () => Promise<void> | void } | null = null;
 let activeNativeCompletedTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+interface VerifiedFirebasePhoneProof {
+  phone: string;
+  firebaseUser?: FirebaseUser;
+  firebaseIdToken?: string;
+  verifiedAt: number;
+}
+
+let lastVerifiedFirebasePhoneProof: VerifiedFirebasePhoneProof | null = null;
+let inFlightNativeVerificationPromise: Promise<VerifyFirebaseOtpResult> | null = null;
+let inFlightNativeVerificationPhone: string | null = null;
 
 function clearNativePhoneListeners(): void {
   if (activeNativeCompletedTimeoutId) {
@@ -124,6 +143,8 @@ const PENDING_PHONE_OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export interface PendingPhoneOtpSession {
   phone: string; // E.164 (+91XXXXXXXXXX)
   provider: 'firebase';
+  channel?: 'native' | 'web';
+  authInstance?: 'primary' | 'fallback';
   purpose?: 'login' | 'profile_update';
   verificationId?: string;
   createdAt: number;
@@ -136,8 +157,12 @@ export function savePendingPhoneOtpSession(session: PendingPhoneOtpSession): voi
   } catch {}
 }
 
-export function clearPendingPhoneOtpSession(): void {
+export function clearPendingPhoneOtpSession(options?: { keepVerifiedProof?: boolean }): void {
   activeNativeVerificationId = null;
+  activeWebVerificationId = null;
+  if (!options?.keepVerifiedProof) {
+    lastVerifiedFirebasePhoneProof = null;
+  }
   try {
     if (typeof window !== 'undefined') {
       localStorage.removeItem(PENDING_PHONE_OTP_STORAGE_KEY);
@@ -147,21 +172,29 @@ export function clearPendingPhoneOtpSession(): void {
 }
 
 export function getPendingPhoneOtpSession(): PendingPhoneOtpSession | null {
+  const isNative = Capacitor.isNativePlatform();
+
   // 1. Check native Android SharedPreferences first (survives WebView / Activity destruction during RecaptchaActivity)
-  const nativePending = getNativePendingPhoneVerification();
-  if (nativePending?.verificationId) {
-    const formatted = nativePending.phone ? formatToE164Phone(nativePending.phone) : '';
-    const session: PendingPhoneOtpSession = {
-      phone: formatted,
-      provider: 'firebase',
-      verificationId: nativePending.verificationId,
-      createdAt: nativePending.timestamp
-    };
-    activeNativeVerificationId = nativePending.verificationId;
-    if (formatted) {
-      lastSentPhoneNumber = formatted;
+  if (isNative) {
+    const nativePending = getNativePendingPhoneVerification();
+    if (nativePending?.verificationId) {
+      const formatted = nativePending.phone ? formatToE164Phone(nativePending.phone) : '';
+      const session: PendingPhoneOtpSession = {
+        phone: formatted,
+        provider: 'firebase',
+        channel: 'native',
+        verificationId: nativePending.verificationId,
+        createdAt: nativePending.timestamp
+      };
+      activeNativeVerificationId = nativePending.verificationId;
+      if (formatted) {
+        lastSentPhoneNumber = formatted;
+      }
+      if (!activeOtpFlowStartedAt && nativePending.timestamp) {
+        activeOtpFlowStartedAt = nativePending.timestamp;
+      }
+      return session;
     }
-    return session;
   }
 
   // 2. Fallback to localStorage (survives page reload / WebView refresh for Firebase sessions)
@@ -179,8 +212,17 @@ export function getPendingPhoneOtpSession(): PendingPhoneOtpSession | null {
       return null;
     }
     if (parsed.provider === 'firebase' && parsed.verificationId) {
-      activeNativeVerificationId = parsed.verificationId;
-      lastSentPhoneNumber = formatToE164Phone(parsed.phone);
+      const formatted = formatToE164Phone(parsed.phone);
+      lastSentPhoneNumber = formatted;
+      if (!activeOtpFlowStartedAt && parsed.createdAt) {
+        activeOtpFlowStartedAt = Number(parsed.createdAt);
+      }
+      if (isNative && parsed.channel !== 'web') {
+        activeNativeVerificationId = parsed.verificationId;
+      } else if (!isNative) {
+        activeWebVerificationId = parsed.verificationId;
+        activeWebAuthInstanceKind = parsed.authInstance === 'fallback' ? 'fallback' : 'primary';
+      }
       return parsed;
     }
     return null;
@@ -724,11 +766,97 @@ async function resolveFirebaseIdToken(firebaseUser?: FirebaseUser): Promise<stri
   try {
     if (Capacitor.isNativePlatform()) {
       const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
-      const res = await FirebaseAuthentication.getIdToken();
+      const res = await FirebaseAuthentication.getIdToken({ forceRefresh: false }).catch(() => null);
       if (res?.token) return res.token;
+      const refreshed = await FirebaseAuthentication.getIdToken({ forceRefresh: true }).catch(() => null);
+      if (refreshed?.token) return refreshed.token;
     }
   } catch {}
   return undefined;
+}
+
+/**
+ * Decodes the unverified JWT auth_time claim (seconds -> ms) purely as a freshness hint
+ * alongside Firebase SDK metadata. The server always performs full cryptographic token verification.
+ */
+function extractJwtAuthTime(token?: string): number | undefined {
+  try {
+    if (!token || typeof token !== 'string') return undefined;
+    const parts = token.split('.');
+    if (parts.length < 2) return undefined;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const jsonStr =
+      typeof atob === 'function'
+        ? atob(padded)
+        : Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(jsonStr);
+    if (typeof payload?.auth_time === 'number' && payload.auth_time > 0) {
+      return payload.auth_time;
+    }
+  } catch {}
+  return undefined;
+}
+
+/**
+ * Checks whether Firebase Auth already holds a freshly verified user for the current OTP flow
+ * (e.g. Android Play Services instant verification / SMS auto-retrieval completed just before
+ * the user tapped Verify Otp).
+ */
+async function resolveFreshVerifiedFirebaseUser(
+  targetPhone: string
+): Promise<{ firebaseUser: FirebaseUser; firebaseIdToken: string } | null> {
+  if (!activeOtpFlowStartedAt) return null;
+
+  try {
+    if (Capacitor.isNativePlatform()) {
+      const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
+      const currentRes = await FirebaseAuthentication.getCurrentUser().catch(() => null);
+      const nativeUser: any = currentRes?.user;
+      if (!nativeUser?.phoneNumber) return null;
+
+      const token = await resolveFirebaseIdToken(nativeUser);
+      if (!token) return null;
+
+      const lastSignInCandidate =
+        nativeUser?.metadata?.lastSignInTime ??
+        nativeUser?.lastSignInTime ??
+        extractJwtAuthTime(token);
+
+      if (
+        isFreshFirebaseUserForOtpFlow({
+          userPhone: nativeUser.phoneNumber,
+          targetPhone,
+          lastSignInTime: lastSignInCandidate,
+          flowStartedAtMs: activeOtpFlowStartedAt
+        })
+      ) {
+        return { firebaseUser: nativeUser as FirebaseUser, firebaseIdToken: token };
+      }
+      return null;
+    }
+
+    const candidates = [firebaseAuth.currentUser, fallbackFirebaseAuth?.currentUser].filter(
+      (u): u is FirebaseUser => Boolean(u && u.phoneNumber)
+    );
+    for (const candidate of candidates) {
+      const token = await resolveFirebaseIdToken(candidate);
+      if (!token) continue;
+      const lastSignInCandidate = candidate.metadata?.lastSignInTime ?? extractJwtAuthTime(token);
+      if (
+        isFreshFirebaseUserForOtpFlow({
+          userPhone: candidate.phoneNumber,
+          targetPhone,
+          lastSignInTime: lastSignInCandidate,
+          flowStartedAtMs: activeOtpFlowStartedAt
+        })
+      ) {
+        return { firebaseUser: candidate, firebaseIdToken: token };
+      }
+    }
+  } catch {}
+
+  return null;
 }
 
 /**
@@ -754,8 +882,11 @@ export async function sendFirebasePhoneOtp(
   const purpose = callbacks?.purpose || 'login';
   const requestSeq = ++activeSendRequestSeq;
 
+  activeOtpFlowStartedAt = Date.now();
   lastSentPhoneNumber = formattedPhone;
   activeConfirmationResult = null;
+  inFlightNativeVerificationPromise = null;
+  inFlightNativeVerificationPhone = null;
   clearPendingPhoneOtpSession();
   clearNativePhoneListeners();
 
@@ -783,7 +914,7 @@ export async function sendFirebasePhoneOtp(
 
         // Listen for Google Play Services SMS Auto-Retrieval & Instant Verification
         activeNativeCompletedSub = await FirebaseAuthentication.addListener('phoneVerificationCompleted', async (event) => {
-          if (hasHandledCompletion) return;
+          if (requestSeq !== activeSendRequestSeq || hasHandledCompletion) return;
           hasHandledCompletion = true;
 
           const retrievedCode = (event?.verificationCode || '').replace(/\D/g, '').slice(0, 6);
@@ -795,7 +926,14 @@ export async function sendFirebasePhoneOtp(
 
           if (!hasResolved) {
             hasResolved = true;
-            cleanupWaiters();
+            // Only drop phoneCodeSent waiter early if we already received a verified Firebase user;
+            // otherwise keep it briefly in case phoneCodeSent delivers verificationId right after.
+            if (event?.user) {
+              cleanupWaiters();
+            } else if (timeoutId) {
+              clearTimeout(timeoutId);
+              timeoutId = null;
+            }
             resolve({
               success: true,
               formattedPhone,
@@ -805,55 +943,128 @@ export async function sendFirebasePhoneOtp(
             });
           }
 
-          try {
-            if (event?.user) {
-              clearPendingPhoneOtpSession();
-              clearNativePhoneListeners();
-              if (purpose === 'profile_update') {
-                callbacks?.onNativeVerificationCompleted?.({
-                  success: true,
-                  firebaseUser: event.user as any
-                });
-              } else {
+          const runCompletion = async (): Promise<VerifyFirebaseOtpResult> => {
+            try {
+              if (event?.user) {
                 const firebaseIdToken = await resolveFirebaseIdToken(event.user as any);
+                // Persist verified proof BEFORE clearing pending verificationId so manual
+                // Verify Otp clicks never hit a false "Verification session expired" error.
+                lastVerifiedFirebasePhoneProof = {
+                  phone: formattedPhone,
+                  firebaseUser: event.user as any,
+                  firebaseIdToken,
+                  verifiedAt: Date.now()
+                };
+                clearNativePhoneListeners();
+
+                if (purpose === 'profile_update') {
+                  clearPendingPhoneOtpSession();
+                  return {
+                    success: true,
+                    firebaseUser: event.user as any
+                  };
+                }
+
                 const bridgeResult = await bridgeVerifiedPhoneToSupabase(
                   formattedPhone,
                   undefined,
                   event.user as any,
                   firebaseIdToken
                 );
-                callbacks?.onNativeVerificationCompleted?.({
+                if (bridgeResult.success) {
+                  clearPendingPhoneOtpSession();
+                } else {
+                  clearPendingPhoneOtpSession({ keepVerifiedProof: true });
+                }
+                return {
                   success: bridgeResult.success,
                   user: bridgeResult.user,
                   session: bridgeResult.session,
                   profile: bridgeResult.profile,
                   firebaseUser: event.user as any,
                   error: bridgeResult.error
-                });
+                };
               }
-            } else if (retrievedCode.length === 6 && activeNativeVerificationId) {
-              if (purpose === 'profile_update') {
-                const verifyOnly = await verifyPhoneOtpOnly(retrievedCode, formattedPhone);
-                callbacks?.onNativeVerificationCompleted?.({
-                  success: verifyOnly.success,
-                  error: verifyOnly.error
-                });
-              } else {
-                const autoResult = await verifyFirebaseOtpAndBridgeToSupabase(retrievedCode, undefined, formattedPhone);
-                callbacks?.onNativeVerificationCompleted?.(autoResult);
+
+              // Wait briefly for phoneCodeSent if verificationCode arrived milliseconds earlier
+              if (retrievedCode.length === 6 && !activeNativeVerificationId) {
+                getPendingPhoneOtpSession();
+                if (!activeNativeVerificationId) {
+                  await new Promise((r) => setTimeout(r, 350));
+                  getPendingPhoneOtpSession();
+                }
               }
-            } else {
-              callbacks?.onNativeVerificationCompleted?.({
+
+              if (retrievedCode.length === 6 && activeNativeVerificationId) {
+                if (purpose === 'profile_update') {
+                  const verifyOnly = await verifyPhoneOtpOnly(retrievedCode, formattedPhone);
+                  return {
+                    success: verifyOnly.success,
+                    error: verifyOnly.error
+                  };
+                }
+                return await verifyFirebaseOtpAndBridgeToSupabase(retrievedCode, undefined, formattedPhone);
+              }
+
+              // Final check: native FirebaseAuth may already hold the freshly signed-in user
+              const freshUser = await resolveFreshVerifiedFirebaseUser(formattedPhone);
+              if (freshUser) {
+                lastVerifiedFirebasePhoneProof = {
+                  phone: formattedPhone,
+                  firebaseUser: freshUser.firebaseUser,
+                  firebaseIdToken: freshUser.firebaseIdToken,
+                  verifiedAt: Date.now()
+                };
+                if (purpose === 'profile_update') {
+                  clearPendingPhoneOtpSession();
+                  return { success: true, firebaseUser: freshUser.firebaseUser };
+                }
+                const bridgeResult = await bridgeVerifiedPhoneToSupabase(
+                  formattedPhone,
+                  undefined,
+                  freshUser.firebaseUser,
+                  freshUser.firebaseIdToken
+                );
+                if (bridgeResult.success) {
+                  clearPendingPhoneOtpSession();
+                } else {
+                  clearPendingPhoneOtpSession({ keepVerifiedProof: true });
+                }
+                return {
+                  success: bridgeResult.success,
+                  user: bridgeResult.user,
+                  session: bridgeResult.session,
+                  profile: bridgeResult.profile,
+                  firebaseUser: freshUser.firebaseUser,
+                  error: bridgeResult.error
+                };
+              }
+
+              return {
                 success: false,
                 error: 'Automatic verification could not complete. Please enter the 6-digit OTP or request a new code.'
-              });
+              };
+            } catch (autoErr: any) {
+              console.warn('[Native Firebase Phone Auth] Auto-completion error:', autoErr);
+              return {
+                success: false,
+                error: autoErr?.message || 'Automatic verification failed. Please try again.'
+              };
             }
-          } catch (autoErr: any) {
-            console.warn('[Native Firebase Phone Auth] Auto-completion error:', autoErr);
-            callbacks?.onNativeVerificationCompleted?.({
-              success: false,
-              error: autoErr?.message || 'Automatic verification failed. Please try again.'
-            });
+          };
+
+          const completionPromise = runCompletion();
+          inFlightNativeVerificationPromise = completionPromise;
+          inFlightNativeVerificationPhone = formattedPhone;
+
+          try {
+            const completionResult = await completionPromise;
+            callbacks?.onNativeVerificationCompleted?.(completionResult);
+          } finally {
+            if (inFlightNativeVerificationPromise === completionPromise) {
+              inFlightNativeVerificationPromise = null;
+              inFlightNativeVerificationPhone = null;
+            }
           }
         });
 
@@ -871,6 +1082,7 @@ export async function sendFirebasePhoneOtp(
             savePendingPhoneOtpSession({
               phone: formattedPhone,
               provider: 'firebase',
+              channel: 'native',
               purpose,
               verificationId: event.verificationId,
               createdAt: Date.now()
@@ -1018,6 +1230,21 @@ export async function sendFirebasePhoneOtp(
     }
 
     activeConfirmationResult = confirmationResult;
+    const authKind: 'primary' | 'fallback' =
+      fallbackFirebaseAuth && authInstance === fallbackFirebaseAuth ? 'fallback' : 'primary';
+    activeWebAuthInstanceKind = authKind;
+    if (confirmationResult?.verificationId) {
+      activeWebVerificationId = confirmationResult.verificationId;
+      savePendingPhoneOtpSession({
+        phone: formattedPhone,
+        provider: 'firebase',
+        channel: 'web',
+        authInstance: authKind,
+        purpose,
+        verificationId: confirmationResult.verificationId,
+        createdAt: Date.now()
+      });
+    }
     return {
       success: true as const,
       formattedPhone,
@@ -1145,8 +1372,8 @@ export async function verifyFirebaseOtpAndBridgeToSupabase(
     };
   }
 
-  // Hydrate persisted verificationId if WebView restarted after RecaptchaActivity
-  if (!activeNativeVerificationId && !activeConfirmationResult) {
+  // Hydrate persisted verificationId if WebView or mobile browser reloaded after SMS dispatch
+  if (!activeNativeVerificationId && !activeConfirmationResult && !activeWebVerificationId) {
     getPendingPhoneOtpSession();
   }
 
@@ -1158,41 +1385,115 @@ export async function verifyFirebaseOtpAndBridgeToSupabase(
     };
   }
 
+  const cleanTarget10 = verifiedPhoneNumber.replace(/\D/g, '').slice(-10);
+  const inFlightClean10 = (inFlightNativeVerificationPhone || '').replace(/\D/g, '').slice(-10);
+  const hasInFlightForPhone = Boolean(
+    inFlightNativeVerificationPromise && inFlightClean10 && inFlightClean10 === cleanTarget10
+  );
+
+  // If native auto-verification is already bridging this exact phone number, converge on its result
+  // instead of racing and hitting a false "Verification session expired" error.
+  if (hasInFlightForPhone && inFlightNativeVerificationPromise) {
+    const inFlightResult = await inFlightNativeVerificationPromise.catch(() => null);
+    if (inFlightResult?.success) {
+      return inFlightResult;
+    }
+  }
+
   let firebaseUser: FirebaseUser | undefined;
   let firebaseIdToken: string | undefined;
 
-  // 1. Verify OTP with Native Android / Capacitor Firebase Auth
-  if (activeNativeVerificationId) {
+  const hasValidProof = isRecentFirebasePhoneProofValid(
+    lastVerifiedFirebasePhoneProof,
+    verifiedPhoneNumber
+  );
+
+  const strategy = resolveVerifyOtpStrategy({
+    hasInFlightNative: false,
+    hasValidCachedProof: hasValidProof,
+    hasNativeVerificationId: Boolean(activeNativeVerificationId),
+    hasWebConfirmationResult: Boolean(activeConfirmationResult),
+    hasWebVerificationId: Boolean(!Capacitor.isNativePlatform() && activeWebVerificationId),
+    hasFreshCurrentUser: true // checked asynchronously in fallback branch
+  });
+
+  // 1. Verify OTP with Firebase (or reuse verified Firebase proof / fresh auto-verified session)
+  if (strategy === 'cached_proof' && lastVerifiedFirebasePhoneProof) {
+    firebaseUser = lastVerifiedFirebasePhoneProof.firebaseUser;
+    firebaseIdToken =
+      lastVerifiedFirebasePhoneProof.firebaseIdToken || (await resolveFirebaseIdToken(firebaseUser));
+  } else if (strategy === 'native_verification_id' && activeNativeVerificationId) {
     try {
       const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
       const signInResult = await FirebaseAuthentication.confirmVerificationCode({
         verificationId: activeNativeVerificationId,
         verificationCode: cleanCode
       });
-      clearPendingPhoneOtpSession();
-      clearNativePhoneListeners();
-      console.log('[Native Firebase Phone Auth] Successfully verified OTP! Native User UID:', signInResult.user?.uid);
       firebaseUser = signInResult.user as any;
       firebaseIdToken = await resolveFirebaseIdToken(firebaseUser);
+      lastVerifiedFirebasePhoneProof = {
+        phone: verifiedPhoneNumber,
+        firebaseUser,
+        firebaseIdToken,
+        verifiedAt: Date.now()
+      };
+      clearPendingPhoneOtpSession({ keepVerifiedProof: true });
+      clearNativePhoneListeners();
+      console.log('[Native Firebase Phone Auth] Successfully verified OTP! Native User UID:', signInResult.user?.uid);
     } catch (err: any) {
       console.error('[Native Firebase Phone Auth] OTP confirmation failed:', err);
-      const diagnostic = formatFirebasePhoneError(err);
-      if (isExpiredOtpErrorCode(diagnostic.code)) {
-        clearPendingPhoneOtpSession();
-        clearNativePhoneListeners();
+      // Race recovery: Android Play Services onVerificationCompleted may have already verified
+      // and consumed this exact OTP milliseconds before manual confirmVerificationCode ran.
+      if (inFlightNativeVerificationPromise && inFlightNativeVerificationPhone) {
+        const raced = await inFlightNativeVerificationPromise.catch(() => null);
+        if (raced?.success) {
+          return raced;
+        }
       }
-      return {
-        success: false,
-        error: diagnostic.userMessage || err?.message || 'Invalid 6-digit verification code. Please check and try again.'
-      };
+      if (isRecentFirebasePhoneProofValid(lastVerifiedFirebasePhoneProof, verifiedPhoneNumber)) {
+        firebaseUser = lastVerifiedFirebasePhoneProof?.firebaseUser;
+        firebaseIdToken =
+          lastVerifiedFirebasePhoneProof?.firebaseIdToken ||
+          (await resolveFirebaseIdToken(firebaseUser));
+      } else {
+        const freshUser = await resolveFreshVerifiedFirebaseUser(verifiedPhoneNumber);
+        if (freshUser) {
+          firebaseUser = freshUser.firebaseUser;
+          firebaseIdToken = freshUser.firebaseIdToken;
+          lastVerifiedFirebasePhoneProof = {
+            phone: verifiedPhoneNumber,
+            firebaseUser,
+            firebaseIdToken,
+            verifiedAt: Date.now()
+          };
+          clearPendingPhoneOtpSession({ keepVerifiedProof: true });
+          clearNativePhoneListeners();
+        } else {
+          const diagnostic = formatFirebasePhoneError(err);
+          if (isExpiredOtpErrorCode(diagnostic.code)) {
+            clearPendingPhoneOtpSession();
+            clearNativePhoneListeners();
+          }
+          return {
+            success: false,
+            error: diagnostic.userMessage || err?.message || 'Invalid 6-digit verification code. Please check and try again.'
+          };
+        }
+      }
     }
-  } else if (activeConfirmationResult) {
+  } else if (strategy === 'web_confirmation_result' && activeConfirmationResult) {
     try {
       const userCredential = await activeConfirmationResult.confirm(cleanCode);
       firebaseUser = userCredential.user;
       firebaseIdToken = await resolveFirebaseIdToken(firebaseUser);
+      lastVerifiedFirebasePhoneProof = {
+        phone: verifiedPhoneNumber,
+        firebaseUser,
+        firebaseIdToken,
+        verifiedAt: Date.now()
+      };
       activeConfirmationResult = null;
-      clearPendingPhoneOtpSession();
+      clearPendingPhoneOtpSession({ keepVerifiedProof: true });
       resetRecaptchaVerifier();
       console.log('[Firebase Phone Auth] Successfully verified OTP! Firebase UID:', firebaseUser.uid);
     } catch (err: any) {
@@ -1213,11 +1514,59 @@ export async function verifyFirebaseOtpAndBridgeToSupabase(
             : diagnostic.userMessage || err?.message || 'Failed to verify OTP code with Firebase.'
       };
     }
+  } else if (strategy === 'web_verification_id' && activeWebVerificationId) {
+    try {
+      const targetAuth =
+        activeWebAuthInstanceKind === 'fallback' ? getFallbackFirebaseAuth() : firebaseAuth;
+      const credential = PhoneAuthProvider.credential(activeWebVerificationId, cleanCode);
+      const userCredential = await signInWithCredential(targetAuth, credential);
+      firebaseUser = userCredential.user;
+      firebaseIdToken = await resolveFirebaseIdToken(firebaseUser);
+      lastVerifiedFirebasePhoneProof = {
+        phone: verifiedPhoneNumber,
+        firebaseUser,
+        firebaseIdToken,
+        verifiedAt: Date.now()
+      };
+      clearPendingPhoneOtpSession({ keepVerifiedProof: true });
+      resetRecaptchaVerifier();
+      console.log('[Firebase Phone Auth] Verified OTP via persisted verificationId! Firebase UID:', firebaseUser.uid);
+    } catch (err: any) {
+      console.error('[Firebase Phone Auth] Persisted verificationId OTP confirmation failed:', err);
+      const diagnostic = formatFirebasePhoneError(err);
+      if (isExpiredOtpErrorCode(diagnostic.code)) {
+        clearPendingPhoneOtpSession();
+        resetRecaptchaVerifier();
+      }
+      return {
+        success: false,
+        error:
+          diagnostic.code === 'auth/invalid-verification-code'
+            ? 'Invalid 6-digit verification code. Please check and try again.'
+            : isExpiredOtpErrorCode(diagnostic.code)
+            ? 'Verification code has expired. Please request a new code.'
+            : diagnostic.userMessage || err?.message || 'Failed to verify OTP code with Firebase.'
+      };
+    }
   } else {
-    return {
-      success: false,
-      error: 'Verification session expired. Please request a new OTP code.'
-    };
+    // Last-chance recovery: check if Firebase Auth already holds a freshly verified user
+    // from THIS OTP flow (e.g. instant auto-verification completed right before tapping Verify Otp).
+    const freshUser = await resolveFreshVerifiedFirebaseUser(verifiedPhoneNumber);
+    if (freshUser) {
+      firebaseUser = freshUser.firebaseUser;
+      firebaseIdToken = freshUser.firebaseIdToken;
+      lastVerifiedFirebasePhoneProof = {
+        phone: verifiedPhoneNumber,
+        firebaseUser,
+        firebaseIdToken,
+        verifiedAt: Date.now()
+      };
+    } else {
+      return {
+        success: false,
+        error: 'Verification session expired. Please request a new OTP code.'
+      };
+    }
   }
 
   // 2. Bridge verified Firebase phone identity into Supabase
@@ -1233,6 +1582,9 @@ export async function verifyFirebaseOtpAndBridgeToSupabase(
       error: bridgeResult.error || 'Failed to authenticate into Supabase account.'
     };
   }
+
+  // Clear cached verified proof only AFTER the Supabase session bridge succeeds
+  clearPendingPhoneOtpSession();
 
   return {
     success: true,
@@ -1270,9 +1622,14 @@ export async function verifyPhoneOtpOnly(
     };
   }
 
-  // Hydrate persisted verificationId if Android WebView restarted after RecaptchaActivity
-  if (!activeNativeVerificationId && !activeConfirmationResult) {
+  // Hydrate persisted verificationId if Android WebView or browser restarted after RecaptchaActivity
+  if (!activeNativeVerificationId && !activeConfirmationResult && !activeWebVerificationId) {
     getPendingPhoneOtpSession();
+  }
+
+  if (isRecentFirebasePhoneProofValid(lastVerifiedFirebasePhoneProof, formattedPhone)) {
+    clearPendingPhoneOtpSession();
+    return { success: true, formattedPhone };
   }
 
   if (activeNativeVerificationId) {
@@ -1288,6 +1645,12 @@ export async function verifyPhoneOtpOnly(
       return { success: true, formattedPhone };
     } catch (err: any) {
       console.error('[Native Firebase Phone Auth] Profile update OTP verification error:', err);
+      const freshUser = await resolveFreshVerifiedFirebaseUser(formattedPhone);
+      if (freshUser) {
+        clearPendingPhoneOtpSession();
+        clearNativePhoneListeners();
+        return { success: true, formattedPhone };
+      }
       const diagnostic = formatFirebasePhoneError(err);
       if (isExpiredOtpErrorCode(diagnostic.code)) {
         clearPendingPhoneOtpSession();
@@ -1324,6 +1687,39 @@ export async function verifyPhoneOtpOnly(
             : diagnostic.userMessage || err?.message || 'Failed to verify OTP code.'
       };
     }
+  } else if (!Capacitor.isNativePlatform() && activeWebVerificationId) {
+    try {
+      const targetAuth =
+        activeWebAuthInstanceKind === 'fallback' ? getFallbackFirebaseAuth() : firebaseAuth;
+      const credential = PhoneAuthProvider.credential(activeWebVerificationId, cleanCode);
+      await signInWithCredential(targetAuth, credential);
+      clearPendingPhoneOtpSession();
+      resetRecaptchaVerifier();
+      console.log('[Firebase Phone Auth] Phone number updated and verified via persisted verificationId.');
+      return { success: true, formattedPhone };
+    } catch (err: any) {
+      console.error('[Firebase Phone Auth] Persisted verificationId profile OTP error:', err);
+      const diagnostic = formatFirebasePhoneError(err);
+      if (isExpiredOtpErrorCode(diagnostic.code)) {
+        clearPendingPhoneOtpSession();
+        resetRecaptchaVerifier();
+      }
+      return {
+        success: false,
+        error:
+          diagnostic.code === 'auth/invalid-verification-code'
+            ? 'Invalid 6-digit OTP code.'
+            : isExpiredOtpErrorCode(diagnostic.code)
+            ? 'Verification code has expired. Please request a new code.'
+            : diagnostic.userMessage || err?.message || 'Failed to verify OTP code.'
+      };
+    }
+  }
+
+  const freshUser = await resolveFreshVerifiedFirebaseUser(formattedPhone);
+  if (freshUser) {
+    clearPendingPhoneOtpSession();
+    return { success: true, formattedPhone };
   }
 
   return {
@@ -1735,5 +2131,9 @@ export async function signOutFromAll(): Promise<void> {
   clearNativePhoneListeners();
   clearPendingPhoneOtpSession();
   activeConfirmationResult = null;
+  activeWebVerificationId = null;
+  activeOtpFlowStartedAt = 0;
+  inFlightNativeVerificationPromise = null;
+  inFlightNativeVerificationPhone = null;
   lastSentPhoneNumber = null;
 }

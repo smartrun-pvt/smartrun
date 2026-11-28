@@ -23,6 +23,7 @@ import type {
 } from '@simplewebauthn/browser';
 import { Capacitor } from '@capacitor/core';
 import { isNativePhoneApp } from '../utils/platformDetection';
+import { normalizeAndroidCredentialOptions } from '../utils/passkeyHelper';
 
 interface NativePasskeyBridge {
   isSupported?: () => boolean;
@@ -166,7 +167,11 @@ function invokeNativePasskey(
   }
 
   const requestId = `pk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const serialized = JSON.stringify(optionsJSON);
+  const normalizedOptions = normalizeAndroidCredentialOptions(
+    optionsJSON,
+    action === 'create' ? 'register' : 'login'
+  );
+  const serialized = JSON.stringify(normalizedOptions);
 
   return new Promise((resolve, reject) => {
     const timeoutId = setTimeout(() => {

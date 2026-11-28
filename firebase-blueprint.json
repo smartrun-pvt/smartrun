@@ -91,6 +91,7 @@
         "address": { "type": "string", "maxLength": 300 },
         "area": { "type": "string", "maxLength": 100 },
         "role": { "type": "string", "enum": ["customer", "admin"] },
+        "knownLoginIps": { "type": "array", "description": "Normalized past login IP addresses (capped at 100) for new-IP-only security alerts" },
         "createdAt": { "type": "string", "maxLength": 50 }
       },
       "required": ["id", "phone", "name"]

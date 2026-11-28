@@ -262,20 +262,43 @@ export function formatPasskeyError(
 
   const name = String(anyErr?.name || '');
   const code = String(anyErr?.code || '');
+  const domError = String(anyErr?.domError || '');
   const message = String(anyErr?.message || '');
   const lowerMsg = message.toLowerCase();
   const lowerName = name.toLowerCase();
+  const lowerDom = domError.toLowerCase();
+
+  const matchesDom = (shortName: string, snakeName: string) =>
+    lowerName === shortName ||
+    lowerName.includes(snakeName) ||
+    lowerDom === shortName ||
+    lowerDom.includes(snakeName);
 
   // Explicit native cancellation or AbortError
   if (
     anyErr?.isCancelled === true ||
-    lowerName === 'aborterror' ||
+    matchesDom('aborterror', 'abort_error') ||
     code === 'USER_CANCELLED' ||
     lowerMsg.includes('user cancelled') ||
     lowerMsg.includes('user canceled') ||
     lowerMsg.includes('cancellationexception')
   ) {
     return { message: null, isCancelled: true };
+  }
+
+  // Network / CORS connectivity failure (common when Android WebView cannot reach backend)
+  if (
+    lowerMsg.includes('failed to fetch') ||
+    lowerMsg.includes('networkerror') ||
+    lowerMsg.includes('load failed') ||
+    lowerMsg.includes('network request failed')
+  ) {
+    return {
+      message: isNativeApp
+        ? 'Could not reach the SmartRun server to verify passkey. Check your internet connection and ensure the latest server update is deployed.'
+        : 'Could not reach the SmartRun server. Please check your internet connection and try again.',
+      isCancelled: false,
+    };
   }
 
   // Android Credential Manager: No passkey stored on device for this domain
@@ -293,16 +316,18 @@ export function formatPasskeyError(
     };
   }
 
-  // Android Credential Manager provider / Digital Asset Links / signing fingerprint mismatch
+  // Android Credential Manager provider / Google Password Manager unavailable
   if (
     code === 'PROVIDER_UNAVAILABLE' ||
+    code === 'NO_CREATE_OPTION' ||
     lowerMsg.includes('providerconfigurationexception') ||
+    lowerMsg.includes('nocreateoptionexception') ||
     lowerMsg.includes('no create options available') ||
     lowerMsg.includes('no credential manager')
   ) {
     return {
       message:
-        'Google Password Manager / Passkey service is unavailable on this device. Ensure Google Play Services and a device screen lock are enabled.',
+        'Google Password Manager / Passkey service is unavailable on this device. Enable Google Password Manager, Google Play Services, and a device screen lock in Android Settings.',
       isCancelled: false,
     };
   }
@@ -313,7 +338,7 @@ export function formatPasskeyError(
     lowerMsg.includes('incoming request cannot be validated') ||
     lowerMsg.includes('calling app') ||
     lowerMsg.includes('rp id') ||
-    lowerName === 'securityerror'
+    matchesDom('securityerror', 'security_error')
   ) {
     return {
       message: isNativeApp
@@ -324,7 +349,11 @@ export function formatPasskeyError(
   }
 
   // Duplicate passkey already exists on this device during registration
-  if (lowerName === 'invalidstateerror' || lowerMsg.includes('already registered') || lowerMsg.includes('authenticator was previously registered')) {
+  if (
+    matchesDom('invalidstateerror', 'invalid_state_error') ||
+    lowerMsg.includes('already registered') ||
+    lowerMsg.includes('authenticator was previously registered')
+  ) {
     return {
       message: 'A passkey for your SmartRun account is already saved on this device.',
       isCancelled: false,
@@ -333,7 +362,7 @@ export function formatPasskeyError(
 
   // Unsupported browser / embedded WebView / missing HTTPS
   if (
-    lowerName === 'notsupportederror' ||
+    matchesDom('notsupportederror', 'not_supported_error') ||
     code === 'NOT_SUPPORTED' ||
     lowerMsg.includes('not supported') ||
     lowerMsg.includes('publickey-credentials') ||
@@ -348,14 +377,16 @@ export function formatPasskeyError(
     };
   }
 
-  // Browser NotAllowedError:
-  // If it returned almost immediately (< 350ms), the browser rejected it without giving the user a prompt
-  // (e.g., cross-origin iframe, no saved passkey, or policy block) — show a helpful message instead of silently doing nothing!
-  if (lowerName === 'notallowederror') {
+  // Browser or Android NotAllowedError:
+  // If it returned almost immediately (< 350ms), the platform rejected it without showing a prompt.
+  if (matchesDom('notallowederror', 'not_allowed_error')) {
     if (elapsedMs < 350) {
       return {
-        message:
-          mode === 'register'
+        message: isNativeApp
+          ? mode === 'register'
+            ? 'Android blocked passkey creation for this app build. Make sure Google Password Manager and a screen lock are enabled, and install a signed SmartRun release build.'
+            : 'Android could not open the passkey prompt. Ensure a passkey is saved under Profile → Security → Passkey and Google Password Manager is enabled.'
+          : mode === 'register'
             ? 'Your browser blocked passkey creation on this window. Open https://www.smartrun.in in a regular browser tab and ensure screen lock / biometrics is enabled.'
             : 'Passkey prompt could not open here. Make sure you have created a passkey under Profile → Security → Passkey, or open https://www.smartrun.in directly.',
         isCancelled: false,
@@ -414,4 +445,176 @@ export function sanitizePasskeyDeviceName(raw: unknown): SanitizedPasskeyNameRes
   }
   return { valid: true, name: cleaned };
 }
+
+export interface StoredPasskeyRecord {
+  id: string;
+  publicKey: string;
+  userId: string;
+  counter: number;
+  createdAt: string;
+  userName?: string;
+  userEmail?: string;
+  userPhone?: string;
+  transports?: string[];
+  deviceName?: string;
+  lastUsedAt?: string;
+}
+
+/**
+ * Strips every `undefined` field and normalizes values so Firestore `setDoc()`
+ * never throws `Unsupported field value: undefined` when saving phone-only or email-only passkeys.
+ */
+export function sanitizePasskeyRecordForStorage(raw: Partial<StoredPasskeyRecord> | null | undefined): StoredPasskeyRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const publicKey = typeof raw.publicKey === 'string' ? raw.publicKey.trim() : '';
+  const userId = typeof raw.userId === 'string' ? raw.userId.trim() : '';
+  if (!id || !publicKey || !userId) return null;
+
+  const counterNum = Number(raw.counter);
+  const createdAt =
+    typeof raw.createdAt === 'string' && raw.createdAt.trim()
+      ? raw.createdAt.trim()
+      : new Date().toISOString();
+
+  const clean: StoredPasskeyRecord = {
+    id,
+    publicKey,
+    userId,
+    counter: Number.isFinite(counterNum) && counterNum >= 0 ? Math.floor(counterNum) : 0,
+    createdAt,
+  };
+
+  if (typeof raw.userName === 'string' && raw.userName.trim()) {
+    clean.userName = raw.userName.trim();
+  }
+  if (typeof raw.userEmail === 'string' && raw.userEmail.trim()) {
+    clean.userEmail = raw.userEmail.trim();
+  }
+  if (typeof raw.userPhone === 'string' && raw.userPhone.trim()) {
+    clean.userPhone = raw.userPhone.trim();
+  }
+  if (typeof raw.deviceName === 'string' && raw.deviceName.trim()) {
+    clean.deviceName = raw.deviceName.trim();
+  }
+  if (typeof raw.lastUsedAt === 'string' && raw.lastUsedAt.trim()) {
+    clean.lastUsedAt = raw.lastUsedAt.trim();
+  }
+  if (Array.isArray(raw.transports)) {
+    const cleanTransports = raw.transports
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      .map((t) => t.trim());
+    if (cleanTransports.length > 0) {
+      clean.transports = Array.from(new Set(cleanTransports));
+    }
+  }
+
+  return clean;
+}
+
+/**
+ * Merges passkey lists across multiple sources (Firestore, Supabase Auth metadata, local cache)
+ * and linked account IDs without losing custom names or newer usage metadata.
+ */
+export function mergePasskeyRecords(...lists: Array<Array<Partial<StoredPasskeyRecord>> | null | undefined>): StoredPasskeyRecord[] {
+  const byId = new Map<string, StoredPasskeyRecord>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const sanitized = sanitizePasskeyRecordForStorage(item);
+      if (!sanitized) continue;
+      const existing = byId.get(sanitized.id);
+      if (!existing) {
+        byId.set(sanitized.id, sanitized);
+      } else {
+        const existingUsed = existing.lastUsedAt ? Date.parse(existing.lastUsedAt) : 0;
+        const nextUsed = sanitized.lastUsedAt ? Date.parse(sanitized.lastUsedAt) : 0;
+        byId.set(sanitized.id, {
+          ...existing,
+          ...sanitized,
+          counter: Math.max(existing.counter, sanitized.counter),
+          deviceName: sanitized.deviceName || existing.deviceName,
+          lastUsedAt: nextUsed >= existingUsed ? (sanitized.lastUsedAt || existing.lastUsedAt) : existing.lastUsedAt,
+        });
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const tA = Date.parse(a.createdAt || '') || 0;
+    const tB = Date.parse(b.createdAt || '') || 0;
+    return tB - tA;
+  });
+}
+
+/**
+ * Normalizes SimpleWebAuthn v14 JSON options for strict Android Jetpack Credential Manager
+ * (`androidx.credentials` + Google Play Services FIDO2) compatibility without altering Web behavior.
+ */
+export function normalizeAndroidCredentialOptions<T extends Record<string, any>>(
+  options: T,
+  mode: 'register' | 'login'
+): T {
+  if (!options || typeof options !== 'object') return options;
+  const copy: Record<string, any> = { ...options };
+
+  // Some GMS FIDO2 / Credential Manager versions reject empty `hints: []` with DataError
+  if (Array.isArray(copy.hints) && copy.hints.length === 0) {
+    delete copy.hints;
+  }
+
+  if (mode === 'register') {
+    // Prioritize Android-universal algorithms ES256 (-7) and RS256 (-257)
+    if (Array.isArray(copy.pubKeyCredParams)) {
+      const preferredOrder = [-7, -257, -8];
+      const validParams = copy.pubKeyCredParams.filter(
+        (p: any) => p && typeof p.alg === 'number' && p.type === 'public-key'
+      );
+      if (validParams.length > 0) {
+        copy.pubKeyCredParams = [...validParams].sort((a: any, b: any) => {
+          const iA = preferredOrder.indexOf(a.alg);
+          const iB = preferredOrder.indexOf(b.alg);
+          return (iA === -1 ? 99 : iA) - (iB === -1 ? 99 : iB);
+        });
+      }
+    }
+
+    if (Array.isArray(copy.excludeCredentials)) {
+      copy.excludeCredentials = copy.excludeCredentials
+        .filter((c: any) => c && typeof c.id === 'string' && c.id.trim().length > 0)
+        .map((c: any) => {
+          const entry: Record<string, any> = {
+            id: c.id.trim(),
+            type: 'public-key',
+          };
+          if (Array.isArray(c.transports) && c.transports.length > 0) {
+            entry.transports = c.transports.filter((t: unknown) => typeof t === 'string' && t.trim().length > 0);
+          }
+          return entry;
+        });
+    }
+  } else {
+    if (Array.isArray(copy.allowCredentials)) {
+      const cleanedAllow = copy.allowCredentials
+        .filter((c: any) => c && typeof c.id === 'string' && c.id.trim().length > 0)
+        .map((c: any) => {
+          const entry: Record<string, any> = {
+            id: c.id.trim(),
+            type: 'public-key',
+          };
+          if (Array.isArray(c.transports) && c.transports.length > 0) {
+            entry.transports = c.transports.filter((t: unknown) => typeof t === 'string' && t.trim().length > 0);
+          }
+          return entry;
+        });
+      if (cleanedAllow.length > 0) {
+        copy.allowCredentials = cleanedAllow;
+      } else {
+        delete copy.allowCredentials;
+      }
+    }
+  }
+
+  return copy as T;
+}
+
 

@@ -38,6 +38,7 @@ import androidx.credentials.GetPublicKeyCredentialOption;
 import androidx.credentials.PublicKeyCredential;
 import androidx.credentials.exceptions.CreateCredentialCancellationException;
 import androidx.credentials.exceptions.CreateCredentialException;
+import androidx.credentials.exceptions.CreateCredentialNoCreateOptionException;
 import androidx.credentials.exceptions.CreateCredentialProviderConfigurationException;
 import androidx.credentials.exceptions.GetCredentialCancellationException;
 import androidx.credentials.exceptions.GetCredentialException;
@@ -292,14 +293,19 @@ public class MainActivity extends BridgeActivity {
                                 String code = isCancelled ? "USER_CANCELLED" : null;
                                 if (e instanceof CreateCredentialProviderConfigurationException) {
                                     code = "PROVIDER_UNAVAILABLE";
+                                } else if (e instanceof CreateCredentialNoCreateOptionException) {
+                                    code = "NO_CREATE_OPTION";
                                 } else if (e instanceof CreatePublicKeyCredentialDomException) {
                                     CreatePublicKeyCredentialDomException domEx = (CreatePublicKeyCredentialDomException) e;
                                     domError = domEx.getDomError() != null ? domEx.getDomError().getType() : null;
                                 }
+                                String rawMsg = e.getErrorMessage() != null
+                                    ? e.getErrorMessage().toString()
+                                    : (e.getMessage() != null ? e.getMessage() : e.getType());
                                 dispatchPasskeyError(
                                     requestId,
                                     e.getClass().getSimpleName(),
-                                    e.getErrorMessage() != null ? e.getErrorMessage().toString() : e.getMessage(),
+                                    rawMsg,
                                     domError,
                                     isCancelled,
                                     false,
@@ -377,10 +383,13 @@ public class MainActivity extends BridgeActivity {
                                     GetPublicKeyCredentialDomException domEx = (GetPublicKeyCredentialDomException) e;
                                     domError = domEx.getDomError() != null ? domEx.getDomError().getType() : null;
                                 }
+                                String rawMsg = e.getErrorMessage() != null
+                                    ? e.getErrorMessage().toString()
+                                    : (e.getMessage() != null ? e.getMessage() : e.getType());
                                 dispatchPasskeyError(
                                     requestId,
                                     e.getClass().getSimpleName(),
-                                    e.getErrorMessage() != null ? e.getErrorMessage().toString() : e.getMessage(),
+                                    rawMsg,
                                     domError,
                                     isCancelled,
                                     noCredential,

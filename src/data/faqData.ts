@@ -195,9 +195,9 @@ export const ENRICHED_FAQ_LIST: FAQItem[] = [
   {
     id: 'security-login-alerts',
     category: 'security',
-    question: 'Why did I receive an email saying "Important: Login from new device and location"?',
+    question: 'Why did I receive a security login alert email?',
     answer:
-      'SmartRun sends automated security alerts whenever your account is accessed from a new device, mobile browser, or IP network to help protect your profile, saved addresses, and order history. If the login was yours, no action is needed.',
+      'SmartRun sends automated security alerts only when your account is accessed from a new IP address that you have not signed in from previously, helping protect your profile, saved addresses, and order history. If the login was yours, no action is needed.',
     actionLink: {
       text: 'Manage Account Security',
       url: '/profile'

@@ -45,53 +45,94 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
 
   // Check WebAuthn / Native Android Credential Manager support
   useEffect(() => {
-    try {
-      setIsSupported(isPasskeySupported());
-    } catch {
-      setIsSupported(false);
-    }
+    const syncSupport = () => {
+      try {
+        setIsSupported(isPasskeySupported());
+      } catch {
+        setIsSupported(false);
+      }
+    };
+    syncSupport();
+    window.addEventListener('focus', syncSupport);
+    return () => window.removeEventListener('focus', syncSupport);
   }, []);
 
-  const buildPasskeyAuthHeaders = async (platformTag?: string, includeJson = false): Promise<Record<string, string>> => {
-    const headers: Record<string, string> = {};
-    if (includeJson) headers['Content-Type'] = 'application/json';
-    if (platformTag) headers['x-smartrun-platform'] = platformTag;
-    let token: string | null = null;
+  const resolveFreshAuthTokens = async (): Promise<{ primary: string | null; fallback: string | null }> => {
+    let supabaseToken: string | null = null;
     try {
       const { data } = await supabase.auth.getSession();
-      if (data?.session?.access_token) {
-        token = data.session.access_token;
+      const session = data?.session;
+      if (session?.access_token) {
+        const expiresAtMs = (session.expires_at || 0) * 1000;
+        const isExpiredOrSoon = expiresAtMs > 0 && expiresAtMs - Date.now() < 30_000;
+        if (isExpiredOrSoon) {
+          const refreshed = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+          supabaseToken = refreshed?.data?.session?.access_token || session.access_token;
+        } else {
+          supabaseToken = session.access_token;
+        }
       }
     } catch {}
-    if (!token) {
-      token = getServerAuthToken();
+    const serverToken = getServerAuthToken();
+    if (supabaseToken && serverToken && supabaseToken !== serverToken) {
+      return { primary: supabaseToken, fallback: serverToken };
     }
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
+    return { primary: supabaseToken || serverToken || null, fallback: null };
+  };
+
+  // Sends passkey API requests without custom CORS preflight headers (platform goes in JSON body)
+  // and automatically retries once with the server session token if a cached Supabase JWT returns 401.
+  const fetchPasskeyApi = async (
+    path: string,
+    init: { method?: string; body?: Record<string, any> } = {}
+  ): Promise<Response> => {
+    const { primary, fallback } = await resolveFreshAuthTokens();
+    const doRequest = (token: string | null) => {
+      const headers: Record<string, string> = {};
+      if (init.body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+      }
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      return fetch(apiUrl(path), {
+        method: init.method || 'GET',
+        credentials: isNativeApp ? 'omit' : 'include',
+        headers,
+        body: init.body !== undefined ? JSON.stringify(init.body) : undefined
+      });
+    };
+
+    const firstRes = await doRequest(primary);
+    if (firstRes.status === 401 && fallback) {
+      return await doRequest(fallback);
     }
-    return headers;
+    return firstRes;
   };
 
   // Fetch registered passkeys for this user (both server-side and Supabase Auth)
-  const loadPasskeys = async () => {
+  const loadPasskeys = async (opts?: { preserveOnFailure?: boolean; silentErrors?: boolean }) => {
     if (!userId) return;
     setIsLoading(true);
     try {
       let combined: PasskeyItem[] = [];
+      let serverLoadError: string | null = null;
 
-      // 1. Fetch from server passkey store
+      // 1. Fetch from server passkey store (merges all linked IDs for the signed-in user)
       try {
-        const authHeaders = await buildPasskeyAuthHeaders();
-        const res = await fetch(apiUrl(`/api/auth/passkey/list?userId=${encodeURIComponent(userId)}`), {
-          credentials: 'include',
-          headers: authHeaders
-        });
+        const res = await fetchPasskeyApi(`/api/auth/passkey/list?userId=${encodeURIComponent(userId)}`);
         const data = await res.json().catch(() => null);
-        if (data && data.success && Array.isArray(data.credentials)) {
+        if (res.ok && data && data.success && Array.isArray(data.credentials)) {
           combined = [...data.credentials];
+        } else if (!res.ok) {
+          serverLoadError =
+            res.status === 401
+              ? 'Your sign-in session expired. Please sign in again to view your saved passkeys.'
+              : data?.error || `Could not load saved passkeys (HTTP ${res.status}).`;
         }
-      } catch (err) {
+      } catch (err: any) {
         console.debug('[Server Passkeys] Load error:', err);
+        serverLoadError = formatPasskeyError(err, { isNativeApp, mode: 'login' }).message;
       }
 
       // 2. Fetch from Supabase native passkey API if enrolled
@@ -116,7 +157,18 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
         console.debug('[Supabase Passkeys] List notice:', sbErr);
       }
 
-      setPasskeys(combined);
+      if (combined.length > 0 || !opts?.preserveOnFailure || !serverLoadError) {
+        setPasskeys((prev) => {
+          if (opts?.preserveOnFailure && combined.length === 0 && prev.length > 0) {
+            return prev;
+          }
+          return combined;
+        });
+      }
+
+      if (serverLoadError && combined.length === 0 && !opts?.silentErrors) {
+        setMessage({ type: 'error', text: serverLoadError });
+      }
     } catch (e) {
       console.debug('[Passkeys] Load error:', e);
     } finally {
@@ -141,22 +193,19 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
 
     try {
       // 1. Get registration options from server
-      const regHeaders = await buildPasskeyAuthHeaders(platformTag, true);
-      const optRes = await fetch(apiUrl('/api/auth/passkey/register-options'), {
+      const optRes = await fetchPasskeyApi('/api/auth/passkey/register-options', {
         method: 'POST',
-        credentials: 'include',
-        headers: regHeaders,
-        body: JSON.stringify({
+        body: {
           userId,
           email: userProfile?.email || undefined,
           phone: userProfile?.phone || undefined,
           fullName: userProfile?.name || 'Customer',
           platform: platformTag
-        })
+        }
       });
 
       const optData = await optRes.json().catch(() => null);
-      if (!optData || !optData.success || !optData.options) {
+      if (!optRes.ok || !optData || !optData.success || !optData.options) {
         throw new Error(optData?.error || 'Failed to start passkey setup.');
       }
 
@@ -191,12 +240,9 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
       }
 
       // 4. Verify on server
-      const verifyHeaders = await buildPasskeyAuthHeaders(platformTag, true);
-      const verifyRes = await fetch(apiUrl('/api/auth/passkey/register-verify'), {
+      const verifyRes = await fetchPasskeyApi('/api/auth/passkey/register-verify', {
         method: 'POST',
-        credentials: 'include',
-        headers: verifyHeaders,
-        body: JSON.stringify({
+        body: {
           userId,
           response: regResp,
           challengeToken: optData.challengeToken,
@@ -205,12 +251,28 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
           phone: userProfile?.phone || undefined,
           fullName: userProfile?.name || 'Customer',
           platform: platformTag
-        })
+        }
       });
 
       const verifyData = await verifyRes.json().catch(() => null);
-      if (!verifyData || !verifyData.success) {
+      if (!verifyRes.ok || !verifyData || !verifyData.success) {
         throw new Error(verifyData?.error || 'Failed to save passkey on server.');
+      }
+
+      // Optimistically display the saved device immediately even before reloading the full list
+      const savedCred: PasskeyItem | null =
+        verifyData.credential?.id
+          ? verifyData.credential
+          : verifyData.credentialId
+            ? {
+                id: verifyData.credentialId,
+                deviceName: deviceLabel,
+                createdAt: new Date().toISOString(),
+                lastUsedAt: new Date().toISOString()
+              }
+            : null;
+      if (savedCred) {
+        setPasskeys((prev) => [savedCred, ...prev.filter((item) => item.id !== savedCred.id)]);
       }
 
       setMessage({
@@ -219,7 +281,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
           ? 'Passkey saved! Next time you sign in on SmartRun, tap Passkey to unlock instantly with your fingerprint or screen lock.'
           : 'Passkey saved! Next time you sign in, tap Passkey or select it from your browser autofill bar.'
       });
-      await loadPasskeys();
+      await loadPasskeys({ preserveOnFailure: true, silentErrors: true });
     } catch (err: any) {
       const formatted = formatPasskeyError(err, {
         isNativeApp,
@@ -250,19 +312,16 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
         console.debug('[Supabase Passkey Delete notice]:', sbErr);
       }
 
-      const deleteHeaders = await buildPasskeyAuthHeaders();
-      const res = await fetch(
-        apiUrl(`/api/auth/passkey/${encodeURIComponent(id)}?userId=${encodeURIComponent(userId)}`),
-        {
-          method: 'DELETE',
-          credentials: 'include',
-          headers: deleteHeaders
-        }
+      const res = await fetchPasskeyApi(
+        `/api/auth/passkey/${encodeURIComponent(id)}?userId=${encodeURIComponent(userId)}`,
+        { method: 'DELETE' }
       );
       const data = await res.json().catch(() => null);
-      if (data && data.success) {
+      if (res.ok && data && data.success) {
         setPasskeys((prev) => prev.filter((p) => p.id !== id));
         setMessage({ type: 'success', text: 'Passkey removed.' });
+      } else {
+        setMessage({ type: 'error', text: data?.error || 'Failed to delete passkey.' });
       }
     } catch {
       setMessage({ type: 'error', text: 'Failed to delete passkey.' });
@@ -299,17 +358,14 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     setIsSavingRename(true);
     setMessage(null);
     try {
-      const renameHeaders = await buildPasskeyAuthHeaders(undefined, true);
-      const res = await fetch(
-        apiUrl(`/api/auth/passkey/${encodeURIComponent(pk.id)}?userId=${encodeURIComponent(userId)}`),
+      const res = await fetchPasskeyApi(
+        `/api/auth/passkey/${encodeURIComponent(pk.id)}?userId=${encodeURIComponent(userId)}`,
         {
           method: 'PATCH',
-          credentials: 'include',
-          headers: renameHeaders,
-          body: JSON.stringify({
+          body: {
             userId,
             deviceName: validated.name
-          })
+          }
         }
       );
       const data = await res.json().catch(() => null);
@@ -364,11 +420,15 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
           </div>
         )}
 
-        {/* Browser Support Notice if unsupported */}
+        {/* Browser / App Support Notice if unsupported */}
         {!isSupported && (
           <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-800 flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-            <span>Your current browser does not support WebAuthn Passkeys. Please try Chrome, Edge, or Safari.</span>
+            <span>
+              {isNativeApp
+                ? 'This installed Android app build is missing the native passkey bridge. Please update/rebuild the SmartRun APK to enable biometric passkeys.'
+                : 'Your current browser does not support WebAuthn Passkeys. Please try Chrome, Edge, or Safari.'}
+            </span>
           </div>
         )}
 
