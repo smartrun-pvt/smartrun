@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Generate complete Android launcher icons, adaptive icons, splash screens, and PWA icons
-from the master SmartRun logo (public/smartrun.png).
+from the master SmartRun logo (public/SmartRun.png).
 """
 
 import os
@@ -9,7 +9,7 @@ import subprocess
 import shutil
 
 BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
-SRC_IMAGE = os.path.join(BASE_DIR, "public", "smartrun.png")
+SRC_IMAGE = os.path.join(BASE_DIR, "public", "SmartRun.png")
 BG_COLOR = "#F9C017"
 
 if not os.path.exists(SRC_IMAGE):
@@ -22,7 +22,7 @@ TMP_DIR = "/tmp/smartrun_icons"
 os.makedirs(TMP_DIR, exist_ok=True)
 
 # 1. Generate master square icon (1200x1200) centered on the logo
-# The logo in public/smartrun.png (2268x1260) is centered at X=1135, Y=611
+# The logo in public/SmartRun.png (2268x1260) is centered at X=1135, Y=611
 # Cropping a 1200x1200 box centered at (1135, 611):
 # X = 1135 - 600 = 535
 # Y = max(0, 611 - 600) = 11

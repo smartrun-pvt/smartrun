@@ -312,20 +312,20 @@ export const Header = React.memo(({
 
   return (
     <header
-      className="sticky top-0 z-40 bg-gradient-to-b from-[#fffaf0]/95 via-[#fffdf6]/95 to-[#fffdf7]/95 backdrop-blur-md border-b border-amber-200/45 shadow-[0_2px_12px_rgba(120,53,15,0.045)] [transform:translateZ(0)] [backface-visibility:hidden]"
+      className="sticky top-0 z-40 bg-[#fffcf5] border-b border-[#f0e3c6] shadow-[0_2px_10px_rgba(120,53,15,0.05)] [transform:translateZ(0)] [backface-visibility:hidden]"
       style={{ paddingTop: 'var(--safe-area-top, env(safe-area-inset-top, 0px))' }}
     >
       {/* Row 1: Main Brand & Action Bar (glides smoothly behind Row 2 on product detail page scroll) */}
       <div
-        className={`grid bg-transparent transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        className={`grid bg-[#fffcf5] transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
           isRow1Collapsed
             ? 'grid-rows-[0fr] opacity-0 pointer-events-none'
             : 'grid-rows-[1fr] opacity-100'
         }`}
       >
-        <div className="overflow-hidden min-h-0">
+        <div className="overflow-hidden min-h-0 bg-[#fffcf5]">
           <div
-            className={`max-w-7xl mx-auto px-3 sm:px-6 transition-[transform,padding] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] [transform:translateZ(0)] ${
+            className={`max-w-7xl mx-auto px-3 sm:px-6 bg-[#fffcf5] transition-[transform,padding] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] [transform:translateZ(0)] ${
               isRow1Collapsed
                 ? 'py-0 -translate-y-2.5'
                 : 'pt-1.5 pb-1 sm:pt-2.5 sm:pb-1.5 translate-y-0'
@@ -414,9 +414,9 @@ export const Header = React.memo(({
         </div>
       </div>
 
-      {/* Row 2: Unified Seamless Liquid Glass Search Bar + Right-side All Filters Button */}
+      {/* Row 2: Solid Search Bar + Right-side All Filters Button */}
       <div
-        className={`relative z-10 bg-transparent px-3 sm:px-6 transition-[padding] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] [transform:translateZ(0)] ${
+        className={`relative z-10 bg-[#fffcf5] px-3 sm:px-6 transition-[padding] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] [transform:translateZ(0)] ${
           isRow1Collapsed ? 'py-2 sm:py-2.5' : 'pt-1 pb-2 sm:pt-1.5 sm:pb-2.5'
         }`}
       >
@@ -427,7 +427,7 @@ export const Header = React.memo(({
               id="header-product-back-btn"
               type="button"
               onClick={handleProductBack}
-              className="p-1.5 sm:p-2 -ml-1 min-w-[36px] min-h-[36px] text-slate-800 hover:text-black hover:bg-amber-100/60 active:bg-amber-100 rounded-full transition-colors cursor-pointer flex items-center justify-center shrink-0 active:scale-90"
+              className="p-1.5 sm:p-2 -ml-1 min-w-[36px] min-h-[36px] text-slate-800 hover:text-black hover:bg-amber-100 active:bg-amber-200 rounded-full transition-colors cursor-pointer flex items-center justify-center shrink-0 active:scale-90"
               title={isConstructionDetailPage ? 'Back to Construction Store' : 'Back to Electrical Store'}
               aria-label="Back"
             >
@@ -435,7 +435,7 @@ export const Header = React.memo(({
             </button>
           )}
 
-          {/* Liquid Glass Depth Search Bar */}
+          {/* Solid Search Bar */}
           <form
             ref={searchDropdownRef}
             onSubmit={handleSearchSubmit}
@@ -444,7 +444,7 @@ export const Header = React.memo(({
             toolname="search_smartrun_catalog"
             tooldescription="Search SmartRun Kolkata express catalog for electrical wires, switches, MCBs, construction materials, or licensed electricians."
           >
-            <div className="relative flex items-center w-full rounded-full overflow-hidden bg-gradient-to-b from-white/80 via-[#f5efe2]/65 to-white/90 hover:from-white/90 hover:via-[#f7f2e7]/75 hover:to-white/95 focus-within:from-white/95 focus-within:via-white/90 focus-within:to-[#faf7ef]/95 backdrop-blur-xl backdrop-saturate-[190%] border border-white/90 ring-1 ring-amber-900/[0.09] focus-within:border-white focus-within:ring-2 focus-within:ring-[#00875a]/30 shadow-[inset_0_2.5px_7px_rgba(120,53,15,0.13),inset_0_1px_2px_rgba(15,23,42,0.08),inset_0_-3px_6px_rgba(255,255,255,0.98),0_5px_16px_-3px_rgba(120,53,15,0.12),0_2px_5px_rgba(15,23,42,0.06)] hover:shadow-[inset_0_2px_6px_rgba(120,53,15,0.11),inset_0_-3px_7px_rgba(255,255,255,1),0_7px_18px_-3px_rgba(120,53,15,0.14),0_2px_6px_rgba(15,23,42,0.07)] focus-within:shadow-[inset_0_1.5px_4px_rgba(15,23,42,0.06),inset_0_-3px_8px_rgba(255,255,255,1),0_10px_26px_-4px_rgba(0,135,90,0.20),0_4px_10px_rgba(120,53,15,0.09)] before:pointer-events-none before:absolute before:inset-x-3 before:top-[1px] before:h-[48%] before:rounded-full before:bg-gradient-to-b before:from-white/90 before:via-white/35 before:to-transparent after:pointer-events-none after:absolute after:inset-x-5 after:bottom-[1px] after:h-[2px] after:rounded-full after:bg-gradient-to-r after:from-transparent after:via-white/95 after:to-transparent transition-[background-color,border-color,box-shadow] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]">
+            <div className="relative flex items-center w-full rounded-full overflow-hidden bg-white hover:bg-white focus-within:bg-white border border-[#e6dcc6] hover:border-[#d6c7a8] focus-within:border-[#00875a] focus-within:ring-2 focus-within:ring-[#00875a]/25 shadow-[0_1px_3px_rgba(120,53,15,0.07)] transition-[background-color,border-color,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]">
               {/* Google-style Magnifying Glass Icon */}
               <div className="absolute left-3.5 top-1/2 -translate-y-1/2 z-[1] text-stone-400 group-focus-within:text-[#00875a] pointer-events-none transition-colors">
                 <Search className="w-4 h-4 sm:w-4.5 sm:h-4.5" strokeWidth={2.2} />
@@ -482,7 +482,7 @@ export const Header = React.memo(({
                   id="header-clear-search-btn"
                   type="button"
                   onClick={handleClearSearch}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[28px] min-h-[28px] w-7 h-7 flex items-center justify-center rounded-full bg-slate-200/90 hover:bg-slate-300 active:bg-slate-400 text-slate-600 hover:text-slate-900 transition-colors cursor-pointer z-10"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[28px] min-h-[28px] w-7 h-7 flex items-center justify-center rounded-full bg-slate-200 hover:bg-slate-300 active:bg-slate-400 text-slate-600 hover:text-slate-900 transition-colors cursor-pointer z-10"
                   title="Clear search"
                   aria-label="Clear search"
                 >
