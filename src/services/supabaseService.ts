@@ -12,6 +12,11 @@ import { generateUUID as secureGenerateUUID, generateSecureOrderNumber, generate
 import { NEUTRAL_PRODUCT_PLACEHOLDER } from '../data/productColorImages';
 import { sendOrderDeliveredEmail } from './emailService';
 import { createInFlightCachedLoader } from '../utils/productFetchCache';
+import {
+  isInternalPhoneEmail,
+  SESSION_EXPIRED_EVENT,
+  shouldRedirectToLoginOnRefreshFailure
+} from '../utils/phoneSessionSecurity';
 
 // Offline Sync Queue Types & Constants
 export interface PendingSyncItem {
@@ -541,8 +546,17 @@ export async function signInWithEmailPassword(
   password: string
 ): Promise<{ user: User | null; session: Session | null; error: Error | null }> {
   try {
+    const normalizedEmail = email.trim().toLowerCase();
+    if (isInternalPhoneEmail(normalizedEmail)) {
+      return {
+        user: null,
+        session: null,
+        error: new Error('Phone accounts must sign in using OTP verification.')
+      };
+    }
+
     const { data, error } = await supabase.auth.signInWithPassword({
-      email: email.trim().toLowerCase(),
+      email: normalizedEmail,
       password: password
     });
 
@@ -576,8 +590,17 @@ export async function signUpWithEmailPassword(
   fullName?: string
 ): Promise<{ user: User | null; session: Session | null; error: Error | null; requiresEmailVerification?: boolean }> {
   try {
+    const normalizedEmail = email.trim().toLowerCase();
+    if (isInternalPhoneEmail(normalizedEmail)) {
+      return {
+        user: null,
+        session: null,
+        error: new Error('Reserved internal email domain is not allowed.')
+      };
+    }
+
     const { data, error } = await supabase.auth.signUp({
-      email: email.trim().toLowerCase(),
+      email: normalizedEmail,
       password: password,
       options: {
         data: {
@@ -1257,34 +1280,36 @@ export async function signOutUser(): Promise<void> {
 /**
  * 5. Global Auth State Listener & Initial Session Getter
  */
-export async function getInitialAuthSession(): Promise<{ session: Session | null; user: User | null }> {
+export async function getInitialAuthSession(): Promise<{
+  session: Session | null;
+  user: User | null;
+  sessionExpired?: boolean;
+}> {
+  const savedProf = getSavedUserProfile();
+  const hadSavedSession = Boolean(
+    savedProf?.id || activeUserScope || safeGetItem('giriraj_supabase_auth_session')
+  );
+
   try {
     const { data, error } = await supabase.auth.getSession();
     if (error) {
       console.warn('Initial session notice:', error.message);
-      // Attempt explicit refresh if stored refresh token exists
+      // Renew strictly via stored refresh token
+      let refreshError: unknown = error;
       try {
         const refreshRes = await supabase.auth.refreshSession();
         if (refreshRes.data?.session) {
           return { session: refreshRes.data.session, user: refreshRes.data.session.user || null };
         }
-      } catch {}
+        refreshError = refreshRes.error || error;
+      } catch (err) {
+        refreshError = err;
+      }
 
-      // Fallback: silent session recovery using saved phone credentials
-      const savedProf = getSavedUserProfile();
-      if (savedProf?.phone) {
-        const clean10 = savedProf.phone.replace(/\D/g, '').slice(-10);
-        if (clean10.length === 10) {
-          try {
-            const silentRes = await supabase.auth.signInWithPassword({
-              email: `p${clean10}@girirajpower.internal`,
-              password: `GirirajPower@${clean10}#2026`
-            });
-            if (silentRes.data?.session) {
-              return { session: silentRes.data.session, user: silentRes.data.session.user || null };
-            }
-          } catch {}
-        }
+      if (shouldRedirectToLoginOnRefreshFailure({ hadSavedSession, isLoggingOut, error: refreshError })) {
+        clearUserProfile();
+        setActiveUserScope(null);
+        return { session: null, user: null, sessionExpired: true };
       }
 
       return { session: null, user: null };
@@ -1296,56 +1321,41 @@ export async function getInitialAuthSession(): Promise<{ session: Session | null
       const expiresAt = data.session.expires_at || 0;
       if (expiresAt > 0 && expiresAt <= now + 60) {
         console.info('[Supabase Auth] Access token nearing expiration or expired. Refreshing token proactively...');
+        let refreshError: unknown = null;
         try {
           const refreshRes = await supabase.auth.refreshSession();
           if (refreshRes.data?.session) {
             return { session: refreshRes.data.session, user: refreshRes.data.session.user || null };
           }
+          refreshError = refreshRes.error || new Error('Refresh token expired');
         } catch (refreshErr) {
           console.warn('[Supabase Auth] Proactive token refresh notice:', refreshErr);
+          refreshError = refreshErr;
         }
 
-        // Fallback: silent re-auth if token refresh was rejected (e.g. after a day or refresh token rotated)
-        const savedProf = getSavedUserProfile();
-        if (savedProf?.phone) {
-          const clean10 = savedProf.phone.replace(/\D/g, '').slice(-10);
-          if (clean10.length === 10) {
-            try {
-              const silentRes = await supabase.auth.signInWithPassword({
-                email: `p${clean10}@girirajpower.internal`,
-                password: `GirirajPower@${clean10}#2026`
-              });
-              if (silentRes.data?.session) {
-                return { session: silentRes.data.session, user: silentRes.data.session.user || null };
-              }
-            } catch {}
-          }
+        if (expiresAt <= now && shouldRedirectToLoginOnRefreshFailure({ hadSavedSession: true, isLoggingOut, error: refreshError })) {
+          clearUserProfile();
+          setActiveUserScope(null);
+          return { session: null, user: null, sessionExpired: true };
         }
       }
-    } else {
-      // If no session found in memory, try refreshSession in case stored refresh token can rotate
+    } else if (hadSavedSession) {
+      // No session in memory, but a previously saved session exists: try refreshSession using stored refresh token
+      let refreshError: unknown = null;
       try {
         const refreshRes = await supabase.auth.refreshSession();
         if (refreshRes.data?.session) {
           return { session: refreshRes.data.session, user: refreshRes.data.session.user || null };
         }
-      } catch {}
+        refreshError = refreshRes.error || new Error('Session expired');
+      } catch (err) {
+        refreshError = err;
+      }
 
-      // Fallback: check if we have a saved phone profile and silently restore session
-      const savedProf = getSavedUserProfile();
-      if (savedProf?.phone) {
-        const clean10 = savedProf.phone.replace(/\D/g, '').slice(-10);
-        if (clean10.length === 10) {
-          try {
-            const silentRes = await supabase.auth.signInWithPassword({
-              email: `p${clean10}@girirajpower.internal`,
-              password: `GirirajPower@${clean10}#2026`
-            });
-            if (silentRes.data?.session) {
-              return { session: silentRes.data.session, user: silentRes.data.session.user || null };
-            }
-          } catch {}
-        }
+      if (shouldRedirectToLoginOnRefreshFailure({ hadSavedSession, isLoggingOut, error: refreshError })) {
+        clearUserProfile();
+        setActiveUserScope(null);
+        return { session: null, user: null, sessionExpired: true };
       }
     }
 
@@ -1398,34 +1408,29 @@ export function onAuthStateChange(
         callback('SIGNED_OUT', null, null);
         return;
       }
-      // If the user did not explicitly sign out, NEVER log them out!
-      // Preserve active profile across token expiration, app backgrounding, and network dropouts.
       const savedProf = getSavedUserProfile();
-      if (savedProf?.id || activeUserScope) {
-        console.info('[Supabase Auth Listener] Preserving active profile during token renewal/refresh event:', event);
-        // Attempt background silent session renewal via refreshSession first
+      const hadSavedSession = Boolean(savedProf?.id || activeUserScope);
+      if (hadSavedSession) {
+        console.info('[Supabase Auth Listener] Attempting token renewal via refreshSession for event:', event);
+        let refreshError: unknown = null;
         try {
           const refreshed = await supabase.auth.refreshSession();
           if (refreshed.data?.session?.user) {
             callback('TOKEN_REFRESHED', refreshed.data.session, refreshed.data.session.user);
             return;
           }
-        } catch {}
+          refreshError = refreshed.error || new Error('Session refresh failed');
+        } catch (err) {
+          refreshError = err;
+        }
 
-        // Fallback: silent session renewal with deterministic credentials if internal phone user
-        if (savedProf?.phone) {
-          const clean10 = savedProf.phone.replace(/\D/g, '').slice(-10);
-          if (clean10.length === 10) {
-            const canonicalEmail = `p${clean10}@girirajpower.internal`;
-            const deterministicPassword = `GirirajPower@${clean10}#2026`;
-            supabase.auth.signInWithPassword({
-              email: canonicalEmail,
-              password: deterministicPassword
-            }).then((res) => {
-              if (res.data?.session?.user) {
-                callback('TOKEN_REFRESHED', res.data.session, res.data.session.user);
-              }
-            }).catch(() => {});
+        // If refresh token renewal failed terminally, clear stale profile and redirect to /login for fresh OTP
+        if (shouldRedirectToLoginOnRefreshFailure({ hadSavedSession, isLoggingOut, error: refreshError })) {
+          clearUserProfile();
+          setActiveUserScope(null);
+          callback('SIGNED_OUT', null, null);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
           }
         }
         return;

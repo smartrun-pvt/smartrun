@@ -197,14 +197,12 @@ function invokeNativePasskey(
   });
 }
 
-async function cancelActiveWebCeremonyGracefully(): Promise<void> {
+function cancelActiveWebCeremonySync(): void {
   try {
     WebAuthnAbortService.cancelCeremony();
   } catch {
     // Ignore if no ceremony is active
   }
-  // Brief micro-yield so Chrome/Safari clears pending conditional mediation state
-  await new Promise((resolve) => setTimeout(resolve, 60));
 }
 
 export function cancelPasskeyCeremony(): void {
@@ -238,7 +236,7 @@ export async function createPasskeyCredential(
     throw err;
   }
 
-  await cancelActiveWebCeremonyGracefully();
+  cancelActiveWebCeremonySync();
   return await startRegistration({ optionsJSON });
 }
 
@@ -268,7 +266,7 @@ export async function getPasskeyAssertion(
   }
 
   if (!useBrowserAutofill) {
-    await cancelActiveWebCeremonyGracefully();
+    cancelActiveWebCeremonySync();
   }
 
   return await startAuthentication({

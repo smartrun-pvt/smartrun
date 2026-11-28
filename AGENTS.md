@@ -26,7 +26,7 @@ Phone OTP is Firebase Phone Auth only (native `@capacitor-firebase/authenticatio
 - **Android APK (Capacitor Native)**: Uses native Firebase Phone Auth (`@capacitor-firebase/authentication` with Play Integrity, instant verification, and SMS auto-retrieval). Shows a slow-send info message after 15s (`"Still sending... a verification page may open, please complete it."`) with a 120s watchdog.
 - **Website (Browser)**: Uses Firebase Web SDK (`signInWithPhoneNumber`) with invisible reCAPTCHA first on fresh virgin DOM slots, escalating to the visible inline reCAPTCHA iframe only after an invisible failure.
 - **Resend & Rate-Limit Policy**: 60-second resend cooldown with live countdown; resends reuse the same Firebase send path (fresh reCAPTCHA slot on web, `signInWithPhoneNumber` again on native). On `auth/too-many-requests` or `auth/quota-exceeded`, surfaces `"Too many attempts. Please wait 15-30 minutes and try again, or sign in with Google."` and disables Resend for 60 seconds without auto-retrying.
-- **Session Provisioning**: `POST /api/auth/phone-login-session` verifies the Firebase ID token (`verifyFirebasePhoneIdToken`) before provisioning/activating the unified Supabase session via `bridgeVerifiedPhoneToSupabase` and `/api/auth/resolve-phone-user`. Firebase ID token verification is the ONLY way to obtain a phone session.
+- **Session Provisioning**: `POST /api/auth/phone-login-session` verifies the Firebase ID token (`verifyFirebasePhoneIdToken`) or valid server OTP session before rotating the canonical `@girirajpower.internal` Supabase user's password to a fresh 36-byte CSPRNG random secret via `supabase.auth.admin.updateUserById` on the server, signing in on an isolated ephemeral server Supabase client, and returning only `session` (`access_token` + `refresh_token`) to the client. Client code (`firebaseAuthService.ts`, `supabaseService.ts`, `App.tsx`) MUST NEVER compute, store, or submit a password for phone accounts — it only calls `supabase.auth.setSession()` on login and `supabase.auth.refreshSession()` for renewal. Firebase ID token verification (or valid server OTP proof) is the ONLY way to obtain a phone session.
 
 ---
 
@@ -66,6 +66,17 @@ Phone OTP is Firebase Phone Auth only (native `@capacitor-firebase/authenticatio
   1. `/api/auth/resolve-phone-user`: Pre-resolves existing accounts by phone number across memory cache, `user_profiles`, and historic `orders`.
   2. `firebaseAuthService`: Bridges to Supabase using `effectiveUserId = preResolvedUserId || supabaseUser.id`, persists `master_user_id`, `linked_user_id`, and `real_email` in Supabase Auth user metadata.
   3. `supabaseService` & `App.tsx`: Scope user state (`uid_${effectiveUserId}`), fetch orders matching `user.id` OR `effectiveUserId`, and merge existing email, name, avatar, and order history into the active session seamlessly.
+
+### 5. Phone Account Password Elimination & Supabase Dashboard Hardening
+- **Zero Client-Side Password Derivation**: Never derive a Supabase password from a phone number anywhere in `src/` or `server.ts`. Every successful phone verification (`POST /api/auth/phone-login-session`) and internal-account passkey verification rotates the `@girirajpower.internal` user's password on the server to a fresh 36-byte random secret (`crypto.randomBytes(36).toString('base64url')`), signs in on an isolated ephemeral server client, and returns only `access_token` + `refresh_token` for client `supabase.auth.setSession()`.
+- **Refresh-Token-Only Session Renewal**: Client session recovery (`getInitialAuthSession`, `onAuthStateChange`, `appStateChange`) uses `supabase.auth.refreshSession()` exclusively. If the refresh token is missing/expired/invalid, clear stale profile state and redirect the user to `/login` for a fresh Firebase OTP (never silently re-authenticate with a derived password).
+- **Bulk Rotation for Legacy Accounts**: Run either:
+  - Admin endpoint (guarded by `API_SECRET_KEY` via `x-api-key` or `x-admin-key`): `POST /api/admin/auth/rotate-internal-passwords` (supports `{ "dryRun": true }` to preview before rotating).
+  - One-off CLI script: `npx tsx scripts/rotate-internal-phone-passwords.ts` (supports `--dry-run`).
+- **Supabase Dashboard Checklist (Required Operational Hardening)**:
+  1. Open **Supabase Dashboard -> Authentication -> Providers -> Email** and **disable "Allow new users to sign up"** (if self-service email/password signup is not required; server-side `POST /api/auth/register` uses the service-role admin API and blocks `@girirajpower.internal` addresses).
+  2. Run the one-off rotation endpoint/script above so every existing `@girirajpower.internal` account has its legacy password replaced with a unique 36-byte random secret.
+  3. Confirm via a read-only check that direct `supabase.auth.signInWithPassword({ email: "p<10digits>@girirajpower.internal", password: "<legacy>" })` fails with `Invalid login credentials`.
 
 ---
 
@@ -483,3 +494,10 @@ Phone OTP is Firebase Phone Auth only (native `@capacitor-firebase/authenticatio
     - Switched `subPage` in `ProfileView.tsx` to synchronize with React Router search parameters (`useSearchParams({ sub: ... })`), creating tracked, router-native history entries.
     - Handled hardware/software back button: `smartrun:hardware-back` returns to main profile (`setSubPage('main')`), and in `App.tsx`, if `currentPath === '/profile'` with active `sub=`, it returns to `/profile` instead of `/`.
     - When on the main profile page (`/profile` without subpage), pressing Back or gesture back cleanly returns to Home (`/`).
+- [x] **Eliminated Guessable Phone-Login Passwords & Hardened Session Minting**:
+  - Removed all deterministic phone-derived Supabase passwords (`GirirajPower@${phone}#2026`) from `src/App.tsx`, `src/services/supabaseService.ts`, `src/services/firebaseAuthService.ts`, and `server.ts`.
+  - Updated `POST /api/auth/phone-login-session` and Passkey verification in `server.ts` to rotate `@girirajpower.internal` user passwords to a fresh 36-byte CSPRNG value on every verified login via `supabase.auth.admin.updateUserById`, sign in on an isolated ephemeral server Supabase client, and return `access_token` + `refresh_token` for client-only `supabase.auth.setSession()`.
+  - Blocked direct password login and registration for `@girirajpower.internal` accounts in `/api/auth/login`, `/api/auth/register`, and `supabaseService.ts`.
+  - Removed client-side silent renewal using phone credentials; renewed strictly via `supabase.auth.refreshSession()` and redirected expired sessions to `/login` for a fresh Firebase OTP.
+  - Added admin-secret-guarded `POST /api/admin/auth/rotate-internal-passwords` endpoint and `scripts/rotate-internal-phone-passwords.ts` CLI migration script (with `--dry-run` support) to rotate all legacy `@girirajpower.internal` accounts.
+  - Added unit tests and static guardrails in `src/utils/phoneSessionSecurity.node.test.ts` and `src/utils/authSecurity.test.ts`.

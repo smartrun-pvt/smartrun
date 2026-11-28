@@ -11,6 +11,7 @@ import {
 } from '../../services/passkeyService';
 import { formatPasskeyError } from '../../utils/passkeyHelper';
 import { isNativePhoneApp } from '../../utils/platformDetection';
+import { getServerAuthToken } from '../../services/serverAuthService';
 
 interface PasskeyItem {
   id: string;
@@ -44,6 +45,26 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     }
   }, []);
 
+  const buildPasskeyAuthHeaders = async (platformTag?: string, includeJson = false): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {};
+    if (includeJson) headers['Content-Type'] = 'application/json';
+    if (platformTag) headers['x-smartrun-platform'] = platformTag;
+    let token: string | null = null;
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.access_token) {
+        token = data.session.access_token;
+      }
+    } catch {}
+    if (!token) {
+      token = getServerAuthToken();
+    }
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return headers;
+  };
+
   // Fetch registered passkeys for this user (both server-side and Supabase Auth)
   const loadPasskeys = async () => {
     if (!userId) return;
@@ -53,7 +74,11 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
 
       // 1. Fetch from server passkey store
       try {
-        const res = await fetch(apiUrl(`/api/auth/passkey/list?userId=${encodeURIComponent(userId)}`));
+        const authHeaders = await buildPasskeyAuthHeaders();
+        const res = await fetch(apiUrl(`/api/auth/passkey/list?userId=${encodeURIComponent(userId)}`), {
+          credentials: 'include',
+          headers: authHeaders
+        });
         const data = await res.json().catch(() => null);
         if (data && data.success && Array.isArray(data.credentials)) {
           combined = [...data.credentials];
@@ -109,13 +134,11 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
 
     try {
       // 1. Get registration options from server
+      const regHeaders = await buildPasskeyAuthHeaders(platformTag, true);
       const optRes = await fetch(apiUrl('/api/auth/passkey/register-options'), {
         method: 'POST',
         credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-smartrun-platform': platformTag
-        },
+        headers: regHeaders,
         body: JSON.stringify({
           userId,
           email: userProfile?.email || undefined,
@@ -161,13 +184,11 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
       }
 
       // 4. Verify on server
+      const verifyHeaders = await buildPasskeyAuthHeaders(platformTag, true);
       const verifyRes = await fetch(apiUrl('/api/auth/passkey/register-verify'), {
         method: 'POST',
         credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-smartrun-platform': platformTag
-        },
+        headers: verifyHeaders,
         body: JSON.stringify({
           userId,
           response: regResp,
@@ -222,11 +243,13 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
         console.debug('[Supabase Passkey Delete notice]:', sbErr);
       }
 
+      const deleteHeaders = await buildPasskeyAuthHeaders();
       const res = await fetch(
         apiUrl(`/api/auth/passkey/${encodeURIComponent(id)}?userId=${encodeURIComponent(userId)}`),
         {
           method: 'DELETE',
-          credentials: 'include'
+          credentials: 'include',
+          headers: deleteHeaders
         }
       );
       const data = await res.json().catch(() => null);

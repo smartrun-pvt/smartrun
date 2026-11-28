@@ -1351,7 +1351,6 @@ export async function bridgeVerifiedPhoneToSupabase(
   const clean10 = verifiedPhoneNumber.replace(/\D/g, '').slice(-10);
   const formattedE164 = `+91${clean10}`;
   const canonicalEmail = `p${clean10}@girirajpower.internal`;
-  const deterministicPassword = `GirirajPower@${clean10}#2026`;
 
   // Step 0: Ensure any previous different user session in the client is signed out cleanly
   try {
@@ -1418,112 +1417,94 @@ export async function bridgeVerifiedPhoneToSupabase(
   let supabaseSession: any = null;
 
   try {
-    // Step 1: Request server-side session provisioning to ensure credentials exist and match master_user_id
-    try {
-      const resolvedToken = firebaseIdToken || (await resolveFirebaseIdToken(firebaseUser));
-      const sessionProvRes = await fetch(apiUrl('/api/auth/phone-login-session'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({
-          phone: clean10,
-          fullName: preResolvedName || preferredName || 'Customer',
-          preResolvedUserId: preResolvedUserId || undefined,
-          firebaseIdToken: resolvedToken || undefined
-        })
-      });
-      if (sessionProvRes.ok) {
-        const provData = await sessionProvRes.json().catch(() => null);
-        if (provData?.sessionToken) {
-          setServerAuthToken(provData.sessionToken);
-        }
-        if (provData?.effectiveUserId && !preResolvedUserId) {
-          preResolvedUserId = provData.effectiveUserId;
-        }
-        if (provData?.resolvedName && (!preResolvedName || preResolvedName === 'Customer')) {
-          preResolvedName = provData.resolvedName;
-        }
-        if (provData?.resolvedEmail && !preResolvedEmail) {
-          preResolvedEmail = provData.resolvedEmail;
-        }
-      }
-    } catch (provErr) {
-      console.debug('[Phone Bridge] Server session provisioning notice:', provErr);
-    }
-
-    // Step 2: Sign-in with the canonical credentials
-    const signInRes = await supabase.auth.signInWithPassword({
-      email: canonicalEmail,
-      password: deterministicPassword
+    // Step 1: Exchange verified Firebase ID token / server OTP proof for a server-minted
+    // Supabase session (access_token + refresh_token). The server rotates the internal user's
+    // password to a fresh random 36-byte secret and signs in server-side; the client never
+    // holds or computes any password for phone accounts.
+    const resolvedToken = firebaseIdToken || (await resolveFirebaseIdToken(firebaseUser));
+    const sessionProvRes = await fetch(apiUrl('/api/auth/phone-login-session'), {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({
+        phone: clean10,
+        fullName: preResolvedName || preferredName || 'Customer',
+        preResolvedUserId: preResolvedUserId || undefined,
+        firebaseIdToken: resolvedToken || undefined
+      })
     });
 
-    if (!signInRes.error && signInRes.data?.session) {
-      supabaseSession = signInRes.data.session;
-      supabaseUser = signInRes.data.user;
-    } else {
-      // Step 2b: Fallback to signup if first-time user
-      const defaultName = sanitizeCustomerName(preResolvedName) || sanitizeCustomerName(preferredName) || 'Customer';
-      const signUpRes = await supabase.auth.signUp({
-        email: canonicalEmail,
-        password: deterministicPassword,
-        options: {
-          data: {
-            phone: formattedE164,
-            contact_number: formattedE164,
-            full_name: defaultName,
-            master_user_id: preResolvedUserId || `uid_${clean10}`,
-            linked_user_id: preResolvedUserId || `uid_${clean10}`,
-            ...(preResolvedEmail ? { email: preResolvedEmail, real_email: preResolvedEmail } : {})
-          }
-        }
-      });
-
-      if (signUpRes.data?.session) {
-        supabaseSession = signUpRes.data.session;
-        supabaseUser = signUpRes.data.user;
-      } else if (signUpRes.data?.user) {
-        // Retry sign-in immediately if user was created but session needs explicit token
-        const retrySignIn = await supabase.auth.signInWithPassword({
-          email: canonicalEmail,
-          password: deterministicPassword
-        });
-        if (retrySignIn.data?.session) {
-          supabaseSession = retrySignIn.data.session;
-          supabaseUser = retrySignIn.data.user;
-        } else {
-          supabaseUser = signUpRes.data.user;
-        }
-      } else {
-        // If already registered or error, attempt final sign-in retry
-        const finalRetry = await supabase.auth.signInWithPassword({
-          email: canonicalEmail,
-          password: deterministicPassword
-        });
-        if (finalRetry.data?.session) {
-          supabaseSession = finalRetry.data.session;
-          supabaseUser = finalRetry.data.user;
-        } else {
-          console.info('[Phone Bridge] Operating with verified phone identity:', preResolvedUserId || clean10);
-          supabaseUser = {
-            id: preResolvedUserId || `uid_${clean10}`,
-            email: preResolvedEmail || canonicalEmail,
-            phone: formattedE164,
-            user_metadata: {
-              full_name: sanitizeCustomerName(preResolvedName) || sanitizeCustomerName(preferredName) || 'Customer',
-              phone: formattedE164,
-              master_user_id: preResolvedUserId || `uid_${clean10}`
-            }
-          };
-        }
-      }
+    const provData = await sessionProvRes.json().catch(() => null);
+    if (!sessionProvRes.ok || !provData?.success) {
+      return {
+        success: false,
+        user: null,
+        session: null,
+        profile: {
+          id: preResolvedUserId || `uid_${clean10}`,
+          phone: formattedE164,
+          phoneVerified: false,
+          name: preResolvedName || preferredName || 'Customer',
+          email: preResolvedEmail || '',
+          emailVerified: false
+        },
+        error:
+          provData?.error ||
+          'Phone verification session could not be established. Please verify your OTP again.'
+      };
     }
 
-    // Set session in Supabase client to trigger onAuthStateChange and persist across tabs
-    if (supabaseSession) {
-      await supabase.auth.setSession({
-        access_token: supabaseSession.access_token,
-        refresh_token: supabaseSession.refresh_token
+    if (provData.sessionToken) {
+      setServerAuthToken(provData.sessionToken);
+    }
+    if (provData.effectiveUserId && !preResolvedUserId) {
+      preResolvedUserId = provData.effectiveUserId;
+    }
+    if (provData.resolvedName && (!preResolvedName || preResolvedName === 'Customer')) {
+      preResolvedName = provData.resolvedName;
+    }
+    if (provData.resolvedEmail && !preResolvedEmail) {
+      preResolvedEmail = provData.resolvedEmail;
+    }
+
+    // Step 2: Hydrate Supabase client exclusively via supabase.auth.setSession()
+    if (provData.session?.access_token && provData.session?.refresh_token) {
+      const { data: setSessionData, error: setSessionErr } = await supabase.auth.setSession({
+        access_token: provData.session.access_token,
+        refresh_token: provData.session.refresh_token
       });
+      if (setSessionErr) {
+        return {
+          success: false,
+          user: null,
+          session: null,
+          profile: {
+            id: preResolvedUserId || `uid_${clean10}`,
+            phone: formattedE164,
+            phoneVerified: false,
+            name: preResolvedName || preferredName || 'Customer',
+            email: preResolvedEmail || '',
+            emailVerified: false
+          },
+          error: setSessionErr.message || 'Failed to activate authenticated session.'
+        };
+      }
+      supabaseSession = setSessionData?.session || provData.session;
+      supabaseUser = setSessionData?.user || provData.user || null;
+    } else if (provData.user) {
+      supabaseUser = provData.user;
+    } else {
+      console.info('[Phone Bridge] Operating with server-verified phone identity:', preResolvedUserId || clean10);
+      supabaseUser = {
+        id: preResolvedUserId || `uid_${clean10}`,
+        email: preResolvedEmail || canonicalEmail,
+        phone: formattedE164,
+        user_metadata: {
+          full_name: sanitizeCustomerName(preResolvedName) || sanitizeCustomerName(preferredName) || 'Customer',
+          phone: formattedE164,
+          master_user_id: preResolvedUserId || `uid_${clean10}`
+        }
+      };
     }
 
     const effectiveUserId = preResolvedUserId || supabaseUser?.user_metadata?.master_user_id || supabaseUser?.id || `uid_${clean10}`;

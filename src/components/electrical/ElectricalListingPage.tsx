@@ -14,9 +14,14 @@ import {
   ArrowUpDown
 } from 'lucide-react';
 import { ElectricalProduct, FilterState, SortOption } from '../../types/electrical';
-import { fetchElectricalProducts } from '../../services/electricalService';
+import {
+  fetchElectricalProducts,
+  filterAndSortElectricalProducts,
+  transformToElectricalProduct
+} from '../../services/electricalService';
 import { Product } from '../../types';
 import { supabase } from '../../lib/supabaseClient';
+import { isElectricalProduct, isConstructionProduct } from '../../utils/categoryHelper';
 import {
   isWireProduct,
   isPipeProduct,
@@ -37,6 +42,7 @@ interface ElectricalListingPageProps {
   onOpenCart?: () => void;
   searchQuery?: string;
   onSearchChange?: (query: string) => void;
+  products?: Product[];
 }
 
 const ALL_SUBCATEGORIES = [
@@ -69,7 +75,8 @@ export const ElectricalListingPage = React.memo(({
   cartItems = [],
   onOpenCart,
   searchQuery: propSearchQuery,
-  onSearchChange
+  onSearchChange,
+  products: initialProducts
 }: ElectricalListingPageProps) => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -78,9 +85,23 @@ export const ElectricalListingPage = React.memo(({
   const initialSubcategory = searchParams.get('subcategory');
   const initialSearch = searchParams.get('q') || propSearchQuery || '';
 
-  const [products, setProducts] = useState<ElectricalProduct[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [totalCount, setTotalCount] = useState(0);
+  const preloadedElectrical = useMemo(() => {
+    if (!initialProducts || initialProducts.length === 0) return [];
+    return initialProducts
+      .filter((p) => isElectricalProduct(p) && !isConstructionProduct(p))
+      .map(transformToElectricalProduct);
+  }, [initialProducts]);
+
+  const [baseProducts, setBaseProducts] = useState<ElectricalProduct[]>(() => preloadedElectrical);
+  const [loading, setLoading] = useState(() => preloadedElectrical.length === 0);
+
+  // Sync parent catalog updates immediately without flashing loading state
+  useEffect(() => {
+    if (preloadedElectrical.length > 0) {
+      setBaseProducts(preloadedElectrical);
+      setLoading(false);
+    }
+  }, [preloadedElectrical]);
 
   // Filters State
   const [filters, setFilters] = useState<FilterState>({
@@ -138,14 +159,21 @@ export const ElectricalListingPage = React.memo(({
 
   // Dynamic categories and brands from backend products + fallback standard list
   const displaySubcategories = useMemo(() => {
-    const liveSubs = products.map((p) => p.subcategory).filter(Boolean);
+    const liveSubs = baseProducts.map((p) => p.subcategory).filter(Boolean);
     return Array.from(new Set([...liveSubs, ...ALL_SUBCATEGORIES]));
-  }, [products]);
+  }, [baseProducts]);
 
   const displayBrands = useMemo(() => {
-    const liveBrands = products.map((p) => p.brand).filter(Boolean);
+    const liveBrands = baseProducts.map((p) => p.brand).filter(Boolean);
     return Array.from(new Set([...liveBrands, ...ALL_BRANDS]));
-  }, [products]);
+  }, [baseProducts]);
+
+  // Synchronous <1ms filtering, searching, and sorting without network round-trips or skeleton flashes
+  const products = useMemo(
+    () => filterAndSortElectricalProducts(baseProducts, filters, sortOption, deferredSearchQuery),
+    [baseProducts, filters, sortOption, deferredSearchQuery]
+  );
+  const totalCount = products.length;
 
   // Listen to open-all-filters and open-sort-dropdown events from top navbar
   useEffect(() => {
@@ -182,17 +210,17 @@ export const ElectricalListingPage = React.memo(({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Load products whenever filters/sort/search change
+  // Fetch catalog once on mount (if not already preloaded) and keep a single stable realtime subscription
   useEffect(() => {
     let isMounted = true;
-    setLoading(true);
 
-    const loadData = () => {
-      fetchElectricalProducts(filters, sortOption, deferredSearchQuery)
-        .then(({ products: data, total }) => {
+    const loadBaseData = (forceRefresh = false) => {
+      fetchElectricalProducts(undefined, 'popularity', '', { forceRefresh })
+        .then(({ products: data }) => {
           if (isMounted) {
-            setProducts(data);
-            setTotalCount(total);
+            if (data.length > 0 || baseProducts.length === 0) {
+              setBaseProducts(data);
+            }
             setLoading(false);
           }
         })
@@ -202,16 +230,19 @@ export const ElectricalListingPage = React.memo(({
         });
     };
 
-    loadData();
+    if (preloadedElectrical.length === 0) {
+      setLoading(true);
+      loadBaseData(false);
+    }
 
-    // Supabase Real-time listener: Auto-update catalog when products change in Supabase
+    // Single stable Supabase realtime channel: updates base catalog without tearing down on filter clicks
     const channel = supabase
       .channel('electrical_products_realtime')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'products' },
         () => {
-          loadData();
+          loadBaseData(true);
         }
       )
       .subscribe();
@@ -220,7 +251,7 @@ export const ElectricalListingPage = React.memo(({
       isMounted = false;
       supabase.removeChannel(channel);
     };
-  }, [filters, sortOption, deferredSearchQuery]);
+  }, []);
 
   // Sync subcategory filter if URL param changes
   useEffect(() => {

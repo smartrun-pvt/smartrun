@@ -145,16 +145,143 @@ export function transformToElectricalProduct(item: any): ElectricalProduct {
   };
 }
 
+const ELECTRICAL_CACHE_TTL_MS = 60_000;
+let cachedElectricalProducts: ElectricalProduct[] | null = null;
+let cachedElectricalFetchedAt = 0;
+let inFlightElectricalFetch: Promise<ElectricalProduct[]> | null = null;
+
+export function invalidateElectricalProductsCache(): void {
+  cachedElectricalProducts = null;
+  cachedElectricalFetchedAt = 0;
+}
+
 /**
- * Fetch electrical products directly and strictly from Supabase (Strict Database Mode)
- * Ensures all Supabase products (wires, pipes, conduits, switches, fans, lights, MCBs, appliances, etc.) are visible
+ * Pure, synchronous filter + sort pipeline for electrical catalog items.
+ * Enables instant (<1ms) client-side filtering/sorting/searching without redundant network round-trips.
  */
-export async function fetchElectricalProducts(
+export function filterAndSortElectricalProducts(
+  sourceList: ElectricalProduct[],
   filters?: FilterState,
   sort: SortOption = 'popularity',
   searchQuery: string = ''
-): Promise<{ products: ElectricalProduct[]; total: number }> {
-  try {
+): ElectricalProduct[] {
+  let productsList = sourceList.slice();
+
+  // Apply subcategory filters
+  if (filters?.subcategories && filters.subcategories.length > 0) {
+    productsList = productsList.filter((p) => {
+      const pSub = (p.subcategory || '').toLowerCase();
+      const pName = (p.name || '').toLowerCase();
+      const pCat = (p.category || '').toLowerCase();
+      return filters.subcategories.some((sub) => {
+        const s = sub.toLowerCase().trim();
+        if (s === 'all' || s === 'all electrical') return true;
+        return (
+          pSub.includes(s) ||
+          s.includes(pSub) ||
+          pCat.includes(s) ||
+          s.includes(pCat) ||
+          (s.includes('fan') && (pName.includes('fan') || pSub.includes('fan'))) ||
+          ((s.includes('wire') || s.includes('wiring') || s.includes('cable')) && (pName.includes('wire') || pName.includes('cable') || pSub.includes('wire') || pSub.includes('cable') || pSub.includes('wiring'))) ||
+          (s.includes('mcb') && (pName.includes('mcb') || pName.includes('db') || pName.includes('distribution') || pSub.includes('mcb'))) ||
+          ((s.includes('switch') || s.includes('socket')) && (pName.includes('switch') || pName.includes('socket') || pSub.includes('switch') || pSub.includes('socket'))) ||
+          ((s.includes('light') || s.includes('led') || s.includes('bulb')) && (pName.includes('light') || pName.includes('led') || pName.includes('bulb') || pSub.includes('light') || pSub.includes('led') || pSub.includes('lamp'))) ||
+          ((s.includes('pvc') || s.includes('pipe') || s.includes('conduit') || s.includes('box')) && (pName.includes('pipe') || pName.includes('conduit') || pName.includes('pvc') || pName.includes('box') || pName.includes('dalda') || pSub.includes('pvc') || pSub.includes('pipe') || pSub.includes('conduit'))) ||
+          ((s.includes('cctv') || s.includes('surveillance') || s.includes('camera') || s.includes('security')) && (pName.includes('camera') || pName.includes('cctv') || pName.includes('dvr') || pSub.includes('cctv') || pSub.includes('camera'))) ||
+          ((s.includes('appliance') || s.includes('backup') || s.includes('geyser') || s.includes('inverter') || s.includes('home')) && (pName.includes('geyser') || pName.includes('inverter') || pName.includes('heater') || pSub.includes('appliance') || pSub.includes('inverter') || pSub.includes('geyser')))
+        );
+      });
+    });
+  }
+
+  if (filters?.brands && filters.brands.length > 0) {
+    productsList = productsList.filter((p) => {
+      const pBrand = (p.brand || '').toLowerCase();
+      const pName = (p.name || '').toLowerCase();
+      return filters.brands.some((b) => {
+        const brandLower = b.toLowerCase().trim();
+        return pBrand.includes(brandLower) || brandLower.includes(pBrand) || pName.includes(brandLower);
+      });
+    });
+  }
+
+  if (filters?.minPrice !== undefined && filters.minPrice > 0) {
+    productsList = productsList.filter((p) => p.price >= filters.minPrice!);
+  }
+
+  if (filters?.maxPrice !== undefined && filters.maxPrice > 0) {
+    productsList = productsList.filter((p) => p.price <= filters.maxPrice!);
+  }
+
+  if (filters?.minRating !== undefined && filters.minRating > 0) {
+    productsList = productsList.filter((p) => p.rating_avg >= filters.minRating!);
+  }
+
+  if (filters?.minDiscount !== undefined && filters.minDiscount > 0) {
+    productsList = productsList.filter((p) => p.discount_percent >= filters.minDiscount!);
+  }
+
+  if (filters?.inStockOnly) {
+    productsList = productsList.filter((p) => p.stock_quantity > 0);
+  }
+
+  if (searchQuery && searchQuery.trim()) {
+    const q = searchQuery.toLowerCase().trim();
+    const tokens = q.split(/\s+/).filter(Boolean);
+
+    productsList = productsList.filter((p) => {
+      const name = (p.name || '').toLowerCase();
+      const brand = (p.brand || '').toLowerCase();
+      const subcategory = (p.subcategory || '').toLowerCase();
+      const category = (p.category || '').toLowerCase();
+      const desc = (p.description || '').toLowerCase();
+      const specs = typeof p.specifications === 'object' ? JSON.stringify(p.specifications).toLowerCase() : '';
+      const combined = `${name} ${brand} ${subcategory} ${category} ${desc} ${specs}`;
+
+      if (combined.includes(q)) return true;
+      return tokens.every((token) => combined.includes(token));
+    });
+  }
+
+  // Sort order
+  switch (sort) {
+    case 'price_asc':
+      productsList.sort((a, b) => a.price - b.price);
+      break;
+    case 'price_desc':
+      productsList.sort((a, b) => b.price - a.price);
+      break;
+    case 'newest':
+      productsList.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+      break;
+    case 'rating':
+      productsList.sort((a, b) => b.rating_avg - a.rating_avg);
+      break;
+    case 'popularity':
+    default:
+      productsList.sort((a, b) => {
+        if ((b.rating_count || 0) !== (a.rating_count || 0)) {
+          return (b.rating_count || 0) - (a.rating_count || 0);
+        }
+        return (b.created_at || '').localeCompare(a.created_at || '');
+      });
+      break;
+  }
+
+  return productsList;
+}
+
+async function fetchBaseElectricalProducts(forceRefresh = false): Promise<ElectricalProduct[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedElectricalProducts && now - cachedElectricalFetchedAt < ELECTRICAL_CACHE_TTL_MS) {
+    return cachedElectricalProducts;
+  }
+
+  if (!forceRefresh && inFlightElectricalFetch) {
+    return inFlightElectricalFetch;
+  }
+
+  const run = (async (): Promise<ElectricalProduct[]> => {
     let rawData: any[] = [];
 
     try {
@@ -187,125 +314,43 @@ export async function fetchElectricalProducts(
       }
     }
 
-    let productsList: ElectricalProduct[] = [];
+    const mapped =
+      rawData.length > 0
+        ? rawData
+            .filter((row) => isElectricalProduct(row) && !isConstructionProduct(row))
+            .map(transformToElectricalProduct)
+        : [];
 
-    if (rawData.length > 0) {
-      // Strictly include ONLY real electrical equipment and materials from Supabase
-      productsList = rawData
-        .filter((row) => {
-          return isElectricalProduct(row) && !isConstructionProduct(row);
-        })
-        .map(transformToElectricalProduct);
-    } else {
-      productsList = [];
+    if (mapped.length > 0) {
+      cachedElectricalProducts = mapped;
+      cachedElectricalFetchedAt = Date.now();
     }
+    return mapped;
+  })();
 
-    // Apply subcategory filters
-    if (filters?.subcategories && filters.subcategories.length > 0) {
-      productsList = productsList.filter((p) => {
-        const pSub = (p.subcategory || '').toLowerCase();
-        const pName = (p.name || '').toLowerCase();
-        const pCat = (p.category || '').toLowerCase();
-        return filters.subcategories.some((sub) => {
-          const s = sub.toLowerCase().trim();
-          if (s === 'all' || s === 'all electrical') return true;
-          return (
-            pSub.includes(s) ||
-            s.includes(pSub) ||
-            pCat.includes(s) ||
-            s.includes(pCat) ||
-            (s.includes('fan') && (pName.includes('fan') || pSub.includes('fan'))) ||
-            ((s.includes('wire') || s.includes('wiring') || s.includes('cable')) && (pName.includes('wire') || pName.includes('cable') || pSub.includes('wire') || pSub.includes('cable') || pSub.includes('wiring'))) ||
-            (s.includes('mcb') && (pName.includes('mcb') || pName.includes('db') || pName.includes('distribution') || pSub.includes('mcb'))) ||
-            ((s.includes('switch') || s.includes('socket')) && (pName.includes('switch') || pName.includes('socket') || pSub.includes('switch') || pSub.includes('socket'))) ||
-            ((s.includes('light') || s.includes('led') || s.includes('bulb')) && (pName.includes('light') || pName.includes('led') || pName.includes('bulb') || pSub.includes('light') || pSub.includes('led') || pSub.includes('lamp'))) ||
-            ((s.includes('pvc') || s.includes('pipe') || s.includes('conduit') || s.includes('box')) && (pName.includes('pipe') || pName.includes('conduit') || pName.includes('pvc') || pName.includes('box') || pName.includes('dalda') || pSub.includes('pvc') || pSub.includes('pipe') || pSub.includes('conduit'))) ||
-            ((s.includes('cctv') || s.includes('surveillance') || s.includes('camera') || s.includes('security')) && (pName.includes('camera') || pName.includes('cctv') || pName.includes('dvr') || pSub.includes('cctv') || pSub.includes('camera'))) ||
-            ((s.includes('appliance') || s.includes('backup') || s.includes('geyser') || s.includes('inverter') || s.includes('home')) && (pName.includes('geyser') || pName.includes('inverter') || pName.includes('heater') || pSub.includes('appliance') || pSub.includes('inverter') || pSub.includes('geyser')))
-          );
-        });
-      });
+  inFlightElectricalFetch = run.finally(() => {
+    if (inFlightElectricalFetch === run) {
+      inFlightElectricalFetch = null;
     }
+  });
 
-    if (filters?.brands && filters.brands.length > 0) {
-      productsList = productsList.filter((p) => {
-        const pBrand = (p.brand || '').toLowerCase();
-        const pName = (p.name || '').toLowerCase();
-        return filters.brands.some((b) => {
-          const brandLower = b.toLowerCase().trim();
-          return pBrand.includes(brandLower) || brandLower.includes(pBrand) || pName.includes(brandLower);
-        });
-      });
-    }
+  return inFlightElectricalFetch;
+}
 
-    if (filters?.minPrice !== undefined && filters.minPrice > 0) {
-      productsList = productsList.filter((p) => p.price >= filters.minPrice!);
-    }
-
-    if (filters?.maxPrice !== undefined && filters.maxPrice > 0) {
-      productsList = productsList.filter((p) => p.price <= filters.maxPrice!);
-    }
-
-    if (filters?.minRating !== undefined && filters.minRating > 0) {
-      productsList = productsList.filter((p) => p.rating_avg >= filters.minRating!);
-    }
-
-    if (filters?.minDiscount !== undefined && filters.minDiscount > 0) {
-      productsList = productsList.filter((p) => p.discount_percent >= filters.minDiscount!);
-    }
-
-    if (filters?.inStockOnly) {
-      productsList = productsList.filter((p) => p.stock_quantity > 0);
-    }
-
-    if (searchQuery && searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      const tokens = q.split(/\s+/).filter(Boolean);
-      
-      productsList = productsList.filter((p) => {
-        const name = (p.name || '').toLowerCase();
-        const brand = (p.brand || '').toLowerCase();
-        const subcategory = (p.subcategory || '').toLowerCase();
-        const category = (p.category || '').toLowerCase();
-        const desc = (p.description || '').toLowerCase();
-        const specs = typeof p.specifications === 'object' ? JSON.stringify(p.specifications).toLowerCase() : '';
-        const combined = `${name} ${brand} ${subcategory} ${category} ${desc} ${specs}`;
-        
-        // Exact substring match
-        if (combined.includes(q)) return true;
-        
-        // Multi-token match: all words in query match combined text
-        return tokens.every((token) => combined.includes(token));
-      });
-    }
-
-    // Sort order
-    switch (sort) {
-      case 'price_asc':
-        productsList.sort((a, b) => a.price - b.price);
-        break;
-      case 'price_desc':
-        productsList.sort((a, b) => b.price - a.price);
-        break;
-      case 'newest':
-        productsList.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
-        break;
-      case 'rating':
-        productsList.sort((a, b) => b.rating_avg - a.rating_avg);
-        break;
-      case 'popularity':
-      default:
-        productsList.sort((a, b) => {
-          if ((b.rating_count || 0) !== (a.rating_count || 0)) {
-            return (b.rating_count || 0) - (a.rating_count || 0);
-          }
-          // Prioritize newly listed products so they immediately show up
-          return (b.created_at || '').localeCompare(a.created_at || '');
-        });
-        break;
-    }
-
-    return { products: productsList, total: productsList.length };
+/**
+ * Fetch electrical products directly and strictly from Supabase (Strict Database Mode)
+ * Uses a 60s in-memory TTL cache + in-flight deduplication so filter/sort/search changes never stall on network.
+ */
+export async function fetchElectricalProducts(
+  filters?: FilterState,
+  sort: SortOption = 'popularity',
+  searchQuery: string = '',
+  options?: { forceRefresh?: boolean }
+): Promise<{ products: ElectricalProduct[]; total: number }> {
+  try {
+    const baseList = await fetchBaseElectricalProducts(Boolean(options?.forceRefresh));
+    const filtered = filterAndSortElectricalProducts(baseList, filters, sort, searchQuery);
+    return { products: filtered, total: filtered.length };
   } catch (err) {
     console.warn('Supabase electrical products query error:', err);
     return { products: [], total: 0 };

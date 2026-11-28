@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Home, Zap, Building2, ShoppingBag } from 'lucide-react';
 import { hapticLight, hapticSelection } from '../utils/haptics';
+import { prefetchRouteChunk } from '../utils/routePrefetch';
 import {
   NavScrubTab,
   SWIPE_PAUSE_DWELL_MS,
@@ -29,7 +30,7 @@ const PersonNavIcon = ({
   if (isActive) {
     return (
       <svg
-        className={`${className} transition-all`}
+        className={`${className} transition-[transform,color]`}
         viewBox="0 0 24 24"
         fill="currentColor"
       >
@@ -42,7 +43,7 @@ const PersonNavIcon = ({
   }
   return (
     <svg
-      className={`${className} transition-all`}
+      className={`${className} transition-[transform,color]`}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -209,6 +210,9 @@ export const FloatingBottomNav = React.memo(({
 
       const rect = pillEl.getBoundingClientRect();
       const initialTab = resolveScrubTabFromPoint(rect, e.clientX, e.clientY);
+      if (initialTab && initialTab !== 'home') {
+        void prefetchRouteChunk(initialTab);
+      }
 
       activePointerIdRef.current = e.pointerId;
       startXRef.current = e.clientX;
@@ -221,15 +225,17 @@ export const FloatingBottomNav = React.memo(({
 
       const handleWindowPointerMove = (moveEvent: PointerEvent) => {
         if (activePointerIdRef.current !== moveEvent.pointerId) return;
-        const container = pillRef.current;
-        if (!container) return;
+        if (!pillRef.current) return;
 
-        const currentRect = container.getBoundingClientRect();
+        // Use cached rect captured on pointerdown (bottom pill is position:fixed, eliminating per-frame forced layout)
         const hoveredTab = resolveScrubTabFromPoint(
-          currentRect,
+          rect,
           moveEvent.clientX,
           moveEvent.clientY
         );
+        if (hoveredTab && hoveredTab !== 'home' && hoveredTab !== scrubTargetRef.current) {
+          void prefetchRouteChunk(hoveredTab);
+        }
 
         if (
           !isScrubbingRef.current &&
@@ -392,7 +398,7 @@ export const FloatingBottomNav = React.memo(({
           onClick={() => handleButtonClick('home')}
           title="Home"
           aria-label="Home"
-          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-all duration-150 cursor-pointer outline-none bg-transparent ${
+          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-[transform,color] duration-150 cursor-pointer outline-none bg-transparent ${
             isHomeActive
               ? scrubPreviewTab === 'home'
                 ? 'text-emerald-600 font-bold scale-[1.1] -translate-y-0.5'
@@ -400,7 +406,7 @@ export const FloatingBottomNav = React.memo(({
               : 'text-slate-700 hover:text-emerald-600 active:scale-95 font-medium'
           }`}
         >
-          <Home className={`w-6 h-6 sm:w-6.5 sm:h-6.5 mb-1 transition-all ${isHomeActive ? 'stroke-[2.6] text-emerald-600' : 'stroke-[2]'}`} />
+          <Home className={`w-6 h-6 sm:w-6.5 sm:h-6.5 mb-1 transition-[transform,color] ${isHomeActive ? 'stroke-[2.6] text-emerald-600' : 'stroke-[2]'}`} />
           <span className="text-[10.5px] sm:text-[11.5px] leading-tight tracking-tight whitespace-nowrap font-medium">Home</span>
         </button>
 
@@ -408,10 +414,11 @@ export const FloatingBottomNav = React.memo(({
         <button
           id="floating-nav-electrical"
           type="button"
+          onMouseEnter={() => { void prefetchRouteChunk('electrical'); }}
           onClick={() => handleButtonClick('electrical')}
           title="Electrical Supplies"
           aria-label="Electrical Supplies"
-          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-all duration-150 cursor-pointer outline-none bg-transparent ${
+          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-[transform,color] duration-150 cursor-pointer outline-none bg-transparent ${
             isElectricalActive
               ? scrubPreviewTab === 'electrical'
                 ? 'text-blue-600 font-bold scale-[1.1] -translate-y-0.5'
@@ -420,7 +427,7 @@ export const FloatingBottomNav = React.memo(({
           }`}
         >
           <Zap
-            className={`w-6 h-6 sm:w-6.5 sm:h-6.5 mb-1 transition-all ${isElectricalActive ? 'stroke-[2.6] fill-blue-500 text-blue-600' : 'stroke-[2]'}`}
+            className={`w-6 h-6 sm:w-6.5 sm:h-6.5 mb-1 transition-[transform,color] ${isElectricalActive ? 'stroke-[2.6] fill-blue-500 text-blue-600' : 'stroke-[2]'}`}
           />
           <span className="text-[10.5px] sm:text-[11.5px] leading-tight tracking-tight whitespace-nowrap font-medium">Electrical</span>
         </button>
@@ -429,10 +436,11 @@ export const FloatingBottomNav = React.memo(({
         <button
           id="floating-nav-construction"
           type="button"
+          onMouseEnter={() => { void prefetchRouteChunk('construction'); }}
           onClick={() => handleButtonClick('construction')}
           title="Construction Materials"
           aria-label="Construction Materials"
-          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-all duration-150 cursor-pointer outline-none bg-transparent ${
+          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-[transform,color] duration-150 cursor-pointer outline-none bg-transparent ${
             isConstructionActive
               ? scrubPreviewTab === 'construction'
                 ? 'text-amber-600 font-bold scale-[1.1] -translate-y-0.5'
@@ -440,7 +448,7 @@ export const FloatingBottomNav = React.memo(({
               : 'text-slate-700 hover:text-amber-600 active:scale-95 font-medium'
           }`}
         >
-          <Building2 className={`w-6 h-6 sm:w-6.5 sm:h-6.5 mb-1 transition-all ${isConstructionActive ? 'stroke-[2.6] text-amber-600' : 'stroke-[2]'}`} />
+          <Building2 className={`w-6 h-6 sm:w-6.5 sm:h-6.5 mb-1 transition-[transform,color] ${isConstructionActive ? 'stroke-[2.6] text-amber-600' : 'stroke-[2]'}`} />
           <span className="text-[10.5px] sm:text-[11.5px] leading-tight tracking-tight whitespace-nowrap font-medium">Materials</span>
         </button>
 
@@ -448,10 +456,11 @@ export const FloatingBottomNav = React.memo(({
         <button
           id="floating-nav-technician"
           type="button"
+          onMouseEnter={() => { void prefetchRouteChunk('technicians'); }}
           onClick={() => handleButtonClick('technicians')}
           title="Certified Technicians & Specialists"
           aria-label="Technicians"
-          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-all duration-150 cursor-pointer outline-none bg-transparent ${
+          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-[transform,color] duration-150 cursor-pointer outline-none bg-transparent ${
             isTechnicianActive
               ? scrubPreviewTab === 'technicians'
                 ? 'text-indigo-600 font-bold scale-[1.1] -translate-y-0.5'
@@ -470,10 +479,11 @@ export const FloatingBottomNav = React.memo(({
         <button
           id="floating-nav-cart"
           type="button"
+          onMouseEnter={() => { void prefetchRouteChunk('cart'); }}
           onClick={() => handleButtonClick('cart')}
           title={cartCount > 0 ? `Cart (${cartCount} items)` : 'View Cart'}
           aria-label="Shopping Cart"
-          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-all duration-150 cursor-pointer outline-none bg-transparent relative ${
+          className={`flex-1 min-w-0 flex flex-col items-center justify-center py-1.5 sm:py-2 px-1 rounded-full transition-[transform,color] duration-150 cursor-pointer outline-none bg-transparent relative ${
             isCartActive
               ? scrubPreviewTab === 'cart'
                 ? 'text-emerald-600 font-bold scale-[1.1] -translate-y-0.5'
@@ -485,7 +495,7 @@ export const FloatingBottomNav = React.memo(({
         >
           <div className="relative">
             <ShoppingBag
-              className={`w-6 h-6 sm:w-6.5 sm:h-6.5 mb-1 transition-all ${
+              className={`w-6 h-6 sm:w-6.5 sm:h-6.5 mb-1 transition-[transform,color] ${
                 isCartActive
                   ? 'stroke-[2.6] text-emerald-600'
                   : cartCount > 0

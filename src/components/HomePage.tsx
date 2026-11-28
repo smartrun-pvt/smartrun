@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Zap,
@@ -340,6 +340,274 @@ const PARTNER_BRANDS = [
   { name: 'Supreme', segment: 'Plumbing & Drainage', badge: 'Heavy Duty' }
 ];
 
+/**
+ * Isolated Hero Poster Carousel so the 6-second slide interval never re-renders the rest of HomePage.
+ * Automatically pauses when scrolled out of view or when the browser tab / app is backgrounded.
+ */
+const HeroPosterCarousel = React.memo(() => {
+  const [activePosterIndex, setActivePosterIndex] = useState(0);
+  const [prevPosterIndex, setPrevPosterIndex] = useState(0);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const isInViewRef = useRef(true);
+
+  useEffect(() => {
+    const el = sectionRef.current;
+    let observer: IntersectionObserver | null = null;
+    if (el && typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          isInViewRef.current = Boolean(entries[0]?.isIntersecting);
+        },
+        { threshold: 0.1 }
+      );
+      observer.observe(el);
+    }
+
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!isInViewRef.current) return;
+      setActivePosterIndex((prev) => {
+        setPrevPosterIndex(prev);
+        return (prev + 1) % HERO_POSTERS.length;
+      });
+    }, 6000);
+
+    return () => {
+      clearInterval(timer);
+      if (observer) observer.disconnect();
+    };
+  }, []);
+
+  return (
+    <section ref={sectionRef} id="row-1-posters" className="relative space-y-4">
+      <div className="relative rounded-2xl sm:rounded-3xl overflow-hidden shadow-xs border border-slate-200 h-56 sm:h-64 md:h-72 w-full [contain:strict]">
+        {HERO_POSTERS.map((poster, index) => {
+          const isActive = index === activePosterIndex;
+          const isPrevious = index === prevPosterIndex;
+          if (!isActive && !isPrevious) return null;
+          return (
+            <div
+              key={poster.id}
+              aria-hidden={!isActive}
+              className={`absolute inset-0 w-full h-full transition-opacity duration-700 ease-out ${
+                isActive ? 'opacity-100 z-10' : 'opacity-0 z-0 pointer-events-none'
+              } bg-gradient-to-r ${poster.bgGradient} text-white px-6 sm:px-10 md:px-12 py-5 sm:py-7 overflow-hidden flex flex-col justify-center`}
+            >
+              {/* Background Layer: Real-Life Painting or Solid Architectural Vectors */}
+              <div className="absolute inset-0 pointer-events-none overflow-hidden select-none">
+                {poster.styleMode === 'painting' && poster.paintingImage ? (
+                  <>
+                    {/* Realistic Architectural / Oil Art Background Layer */}
+                    <img
+                      src={poster.paintingImage}
+                      alt=""
+                      loading={index === 0 ? 'eager' : 'lazy'}
+                      decoding="async"
+                      className="absolute inset-0 w-full h-full object-cover object-center opacity-30 mix-blend-luminosity scale-105"
+                    />
+
+                    {/* Canvas Texture Scrim & Ambient Color Glow */}
+                    <div className="absolute inset-0 bg-gradient-to-r from-black/85 via-black/60 to-black/40" />
+                    <div className="absolute -top-24 -right-24 w-80 h-80 rounded-full bg-amber-400/15 blur-2xl" />
+                    <div className="absolute -bottom-24 right-1/4 w-72 h-72 rounded-full bg-red-600/10 blur-2xl" />
+
+                    {/* Lightweight GPU-friendly stippled canvas mesh texture */}
+                    <div
+                      className="absolute inset-0 opacity-15"
+                      style={{
+                        backgroundImage: 'radial-gradient(rgba(255,255,255,0.28) 1px, transparent 1px)',
+                        backgroundSize: '10px 10px'
+                      }}
+                    />
+
+                    {/* Subtle Architectural Stroke Lines */}
+                    <svg className="absolute right-0 top-0 h-full w-1/2 opacity-20 text-amber-300 pointer-events-none" viewBox="0 0 400 300" fill="none">
+                      <path d="M50 280 L350 40" stroke="currentColor" strokeWidth="1.5" strokeDasharray="6 4" />
+                      <circle cx="350" cy="40" r="4" fill="currentColor" />
+                      <circle cx="50" cy="280" r="3" fill="currentColor" />
+                    </svg>
+                  </>
+                ) : (
+                  <>
+                    {/* Normal Solid/Gradient Ambient Glow Spheres */}
+                    <div className="absolute -top-24 -right-24 w-96 h-96 rounded-full bg-white/10 blur-3xl" />
+                    <div className="absolute -bottom-24 right-1/4 w-80 h-80 rounded-full bg-amber-400/10 blur-3xl" />
+
+                    {/* Normal Solid Design 1: Circuit Vectors */}
+                    {poster.solidPattern === 'circuit' && (
+                      <svg className="absolute right-0 top-0 h-full w-2/3 opacity-20 text-amber-300" viewBox="0 0 600 400" fill="none">
+                        <path d="M100,50 H300 L350,100 H550" stroke="currentColor" strokeWidth="2" strokeDasharray="6 6" />
+                        <path d="M50,150 H250 L300,200 H600" stroke="currentColor" strokeWidth="2.5" />
+                        <path d="M150,280 H350 L400,330 H580" stroke="currentColor" strokeWidth="1.5" />
+                        <circle cx="350" cy="100" r="6" fill="currentColor" />
+                        <circle cx="300" cy="200" r="8" fill="currentColor" />
+                        <circle cx="400" cy="330" r="5" fill="currentColor" />
+                        <circle cx="550" cy="100" r="4" fill="currentColor" />
+                        <rect x="420" y="80" width="40" height="40" rx="8" stroke="currentColor" strokeWidth="2" fill="none" />
+                        <rect x="220" y="240" width="60" height="30" rx="6" stroke="currentColor" strokeWidth="1.5" fill="none" />
+                      </svg>
+                    )}
+
+                    {/* Normal Solid Design 2: Structural Blueprint Grid & Truss */}
+                    {poster.solidPattern === 'blueprint' && (
+                      <svg className="absolute right-0 top-0 h-full w-2/3 opacity-20 text-amber-400" viewBox="0 0 600 400" fill="none">
+                        <line x1="100" y1="380" x2="500" y2="40" stroke="currentColor" strokeWidth="2" />
+                        <line x1="180" y1="380" x2="580" y2="40" stroke="currentColor" strokeWidth="2" />
+                        <line x1="100" y1="380" x2="180" y2="380" stroke="currentColor" strokeWidth="2" />
+                        <line x1="200" y1="300" x2="280" y2="300" stroke="currentColor" strokeWidth="1.5" />
+                        <line x1="300" y1="210" x2="380" y2="210" stroke="currentColor" strokeWidth="1.5" />
+                        <line x1="400" y1="130" x2="480" y2="130" stroke="currentColor" strokeWidth="1.5" />
+                        <path d="M50 50h500M50 120h500M50 190h500M50 260h500M50 330h500" stroke="currentColor" strokeWidth="0.75" strokeDasharray="4 4" />
+                        <path d="M120 20v360M240 20v360M360 20v360M480 20v360" stroke="currentColor" strokeWidth="0.75" strokeDasharray="4 4" />
+                      </svg>
+                    )}
+
+                    {/* Normal Solid Design 3: Waterproof Shield Waves */}
+                    {poster.solidPattern === 'waterproof' && (
+                      <svg className="absolute right-0 top-0 h-full w-2/3 opacity-25 text-emerald-300" viewBox="0 0 600 400" fill="none">
+                        <path d="M0,200 C150,150 250,280 400,220 C500,180 550,260 600,240" stroke="currentColor" strokeWidth="3" />
+                        <path d="M0,240 C120,200 280,320 420,260 C520,220 570,300 600,280" stroke="currentColor" strokeWidth="2" strokeDasharray="8 6" />
+                        <polygon points="450,80 490,105 490,150 450,175 410,150 410,105" stroke="currentColor" strokeWidth="2" fill="none" />
+                        <polygon points="530,130 570,155 570,200 530,225 490,200 490,155" stroke="currentColor" strokeWidth="1.5" fill="none" />
+                        <polygon points="370,130 410,155 410,200 370,225 330,200 330,155" stroke="currentColor" strokeWidth="1.5" fill="none" />
+                      </svg>
+                    )}
+
+                    {/* Normal Solid Design 4: Lighting Halos */}
+                    {poster.solidPattern === 'lighting' && (
+                      <svg className="absolute right-0 top-0 h-full w-2/3 opacity-25 text-indigo-300" viewBox="0 0 600 400" fill="none">
+                        <circle cx="480" cy="120" r="140" stroke="currentColor" strokeWidth="1" strokeDasharray="4 4" />
+                        <circle cx="480" cy="120" r="90" stroke="currentColor" strokeWidth="1.5" />
+                        <circle cx="480" cy="120" r="40" stroke="currentColor" strokeWidth="2" />
+                        <circle cx="480" cy="120" r="12" fill="currentColor" />
+                        <path d="M480 120 L250 380" stroke="currentColor" strokeWidth="1.5" strokeDasharray="6 6" />
+                        <path d="M480 120 L580 380" stroke="currentColor" strokeWidth="1.5" strokeDasharray="6 6" />
+                      </svg>
+                    )}
+
+                    {/* Normal Solid Design 5: Woodworking Caliper & Grain */}
+                    {poster.solidPattern === 'woodwork' && (
+                      <svg className="absolute right-0 top-0 h-full w-2/3 opacity-20 text-amber-300" viewBox="0 0 600 400" fill="none">
+                        <path d="M200 50 Q450 150 480 380" stroke="currentColor" strokeWidth="2" />
+                        <path d="M250 50 Q480 170 510 380" stroke="currentColor" strokeWidth="1.5" />
+                        <path d="M300 50 Q510 190 540 380" stroke="currentColor" strokeWidth="1.5" />
+                        <rect x="380" y="100" width="80" height="120" rx="10" stroke="currentColor" strokeWidth="2" fill="none" />
+                        <circle cx="400" cy="125" r="4" fill="currentColor" />
+                        <circle cx="400" cy="195" r="4" fill="currentColor" />
+                      </svg>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Poster Content */}
+              <div className="relative z-10 w-full flex flex-col justify-between gap-2 sm:gap-3">
+                <div className="max-w-2xl sm:max-w-3xl space-y-2 sm:space-y-3">
+                  {/* Header Tagline or Author Indicator */}
+                  <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold tracking-wide text-amber-300/95">
+                    {poster.type === 'quote' ? (
+                      <span className="italic">✦ {poster.quoteAuthor}</span>
+                    ) : (
+                      <span>● {poster.tagline}</span>
+                    )}
+                  </div>
+
+                  <h2 className="text-xl sm:text-3xl md:text-4xl font-black tracking-tight leading-tight drop-shadow-sm font-serif line-clamp-2">
+                    {poster.title}
+                  </h2>
+                  <p className="text-xs sm:text-sm md:text-base text-slate-100/90 max-w-xl sm:max-w-2xl leading-relaxed font-medium line-clamp-2">
+                    {poster.subtitle}
+                  </p>
+                </div>
+                <div className="pt-1.5 sm:pt-2 w-full flex flex-wrap items-center justify-end gap-3">
+                  <Link
+                    to={poster.link}
+                    tabIndex={isActive ? 0 : -1}
+                    className="group/btn relative overflow-hidden inline-flex items-center gap-2 px-4 sm:px-5 py-2 sm:py-2.5 rounded-2xl bg-gradient-to-b from-white/30 via-white/18 to-white/10 hover:from-white/38 hover:via-cyan-100/22 hover:to-emerald-200/18 text-white font-bold text-xs sm:text-sm backdrop-blur-xl backdrop-saturate-150 border border-white/50 hover:border-white/75 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.72),inset_0_-2px_6px_rgba(255,255,255,0.12),0_8px_24px_rgba(0,0,0,0.22)] hover:shadow-[inset_0_1.5px_1.5px_rgba(255,255,255,0.85),inset_0_-2px_8px_rgba(56,189,248,0.25),0_10px_28px_rgba(14,165,233,0.25)] transition-[transform,box-shadow,border-color,background-color] duration-200 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+                  >
+                    <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-[50%] bg-gradient-to-b from-white/50 via-white/15 to-transparent rounded-t-2xl" />
+                    <span aria-hidden="true" className="pointer-events-none absolute inset-x-3 bottom-0 h-[28%] bg-gradient-to-t from-sky-300/25 via-emerald-300/10 to-transparent rounded-b-2xl" />
+                    <span className="relative z-10 drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]">{poster.ctaText}</span>
+                    <ChevronRight className="relative z-10 w-4 h-4 text-white/95 transition-transform duration-200 group-hover/btn:translate-x-0.5 drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]" />
+                  </Link>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+});
+HeroPosterCarousel.displayName = 'HeroPosterCarousel';
+
+/**
+ * Visibility-aware infinite brand marquee: pauses CSS animation automatically when scrolled off-screen
+ * or when tab is hidden, eliminating idle GPU composition overhead while scrolling through products.
+ */
+const BrandLogoMarquee = React.memo(() => {
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const [isVisible, setIsVisible] = useState(false);
+
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setIsVisible(Boolean(entries[0]?.isIntersecting));
+      },
+      { rootMargin: '120px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div
+      ref={wrapperRef}
+      className="-mx-4 sm:-mx-6 relative overflow-hidden py-3 sm:py-3.5 bg-gradient-to-r from-white via-amber-50/40 to-white rounded-none border-y border-x-0 border-amber-200/60 shadow-[inset_0_1px_2px_rgba(255,255,255,0.9),0_2px_8px_rgba(0,0,0,0.03)]"
+      aria-hidden="true"
+    >
+      <span className="pointer-events-none absolute inset-x-0 top-0 h-[40%] bg-gradient-to-b from-white/60 to-transparent z-5" />
+      <div className="absolute left-0 top-0 bottom-0 w-12 sm:w-16 bg-gradient-to-r from-white via-white/80 to-transparent z-10 pointer-events-none" />
+      <div className="absolute right-0 top-0 bottom-0 w-12 sm:w-16 bg-gradient-to-l from-white via-white/80 to-transparent z-10 pointer-events-none" />
+
+      <div className={`animate-marquee-slow flex items-center gap-6 sm:gap-8 whitespace-nowrap ${isVisible ? '' : 'marquee-paused'}`}>
+        {OFFICIAL_BRANDS.map((brand) => (
+          <Link
+            key={`marquee-1-${brand.id}`}
+            to={brand.targetRoute}
+            tabIndex={-1}
+            className="inline-flex items-center gap-3 px-3 py-1 hover:opacity-80 transition-opacity cursor-pointer select-none shrink-0"
+          >
+            <div className="shrink-0 flex items-center justify-center max-w-[110px] sm:max-w-[130px]">
+              {brand.renderLogo()}
+            </div>
+          </Link>
+        ))}
+
+        {/* Duplicate array for continuous infinite scroll */}
+        {OFFICIAL_BRANDS.map((brand) => (
+          <Link
+            key={`marquee-2-${brand.id}`}
+            to={brand.targetRoute}
+            tabIndex={-1}
+            className="inline-flex items-center gap-3 px-3 py-1 hover:opacity-80 transition-opacity cursor-pointer select-none shrink-0"
+          >
+            <div className="shrink-0 flex items-center justify-center max-w-[110px] sm:max-w-[130px]">
+              {brand.renderLogo()}
+            </div>
+          </Link>
+        ))}
+      </div>
+    </div>
+  );
+});
+BrandLogoMarquee.displayName = 'BrandLogoMarquee';
+
 export const HomePage = React.memo(({
   onAddToCart,
   onUpdateQuantity,
@@ -351,14 +619,12 @@ export const HomePage = React.memo(({
   onRefresh
 }: HomePageProps) => {
   const navigate = useNavigate();
-  const [activePosterIndex, setActivePosterIndex] = useState(0);
-  const [prevPosterIndex, setPrevPosterIndex] = useState(0);
   const [dbProducts, setDbProducts] = useState<Product[]>([]);
   const [isLoadingProducts, setIsLoadingProducts] = useState(false);
   const electricalScrollRef = useRef<HTMLDivElement>(null);
   const constructionScrollRef = useRef<HTMLDivElement>(null);
 
-  const handleRefresh = async () => {
+  const handleRefresh = useCallback(async () => {
     try {
       const data = await fetchProductsFromSupabase();
       if (data && data.length > 0) {
@@ -374,7 +640,7 @@ export const HomePage = React.memo(({
         console.warn('Error in parent onRefresh:', err);
       }
     }
-  };
+  }, [onRefresh]);
 
   // Only fetch/subscribe independently when parent App hasn't already provided live products
   const hasParentProducts = Boolean(products && products.length > 0);
@@ -431,17 +697,6 @@ export const HomePage = React.memo(({
       ref.current.scrollBy({ left: offset, behavior: 'smooth' });
     }
   };
-
-  // Auto-advance posters (tracks previous slide for smooth 2-layer crossfade instead of compositing all 10 slides)
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setActivePosterIndex((prev) => {
-        setPrevPosterIndex(prev);
-        return (prev + 1) % HERO_POSTERS.length;
-      });
-    }, 6000);
-    return () => clearInterval(timer);
-  }, []);
 
   // O(1) cart quantity map to avoid linear scan per product card
   const cartQtyById = useMemo(() => {
@@ -602,7 +857,7 @@ export const HomePage = React.memo(({
                 e.stopPropagation();
                 onAddToCart(product);
               }}
-              className="w-full h-8 px-3 bg-yellow-400 hover:bg-yellow-500 active:bg-yellow-600 text-slate-950 font-black text-xs rounded-lg transition-all shadow-2xs hover:shadow-xs flex items-center justify-center gap-1.5 cursor-pointer select-none"
+              className="w-full h-8 px-3 bg-yellow-400 hover:bg-yellow-500 active:bg-yellow-600 text-slate-950 font-black text-xs rounded-lg transition-[background-color,box-shadow,transform] active:scale-[0.98] shadow-2xs hover:shadow-xs flex items-center justify-center gap-1.5 cursor-pointer select-none"
             >
               <ShoppingCart className="w-3.5 h-3.5" />
               <span>Add to Cart</span>
@@ -627,166 +882,9 @@ export const HomePage = React.memo(({
         <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-12 sm:space-y-16 pt-3 sm:pt-4">
 
         {/* =====================================================================
-            ROW 1: POSTERS (Hero Banner Carousel - Uniform Sleek Rectangular Size & Seamless Motion)
+            ROW 1: POSTERS (Isolated Hero Banner Carousel - Zero Parent Re-renders)
             ===================================================================== */}
-        <section id="row-1-posters" className="relative space-y-4">
-          <div className="relative rounded-2xl sm:rounded-3xl overflow-hidden shadow-xs border border-slate-200 h-56 sm:h-64 md:h-72 w-full [contain:strict]">
-            {HERO_POSTERS.map((poster, index) => {
-              const isActive = index === activePosterIndex;
-              const isPrevious = index === prevPosterIndex;
-              if (!isActive && !isPrevious) return null;
-              return (
-                <div
-                  key={poster.id}
-                  aria-hidden={!isActive}
-                  className={`absolute inset-0 w-full h-full transition-opacity duration-700 ease-out ${
-                    isActive ? 'opacity-100 z-10' : 'opacity-0 z-0 pointer-events-none'
-                  } bg-gradient-to-r ${poster.bgGradient} text-white px-6 sm:px-10 md:px-12 py-5 sm:py-7 overflow-hidden flex flex-col justify-center`}
-                >
-                  {/* Background Layer: Real-Life Painting or Solid Architectural Vectors */}
-                  <div className="absolute inset-0 pointer-events-none overflow-hidden select-none">
-                    {poster.styleMode === 'painting' && poster.paintingImage ? (
-                      <>
-                        {/* Realistic Architectural / Oil Art Background Layer */}
-                        <img
-                          src={poster.paintingImage}
-                          alt=""
-                          loading={index === 0 ? 'eager' : 'lazy'}
-                          decoding="async"
-                          className="absolute inset-0 w-full h-full object-cover object-center opacity-30 mix-blend-luminosity scale-105"
-                        />
-
-                        {/* Canvas Texture Scrim & Ambient Color Glow */}
-                        <div className="absolute inset-0 bg-gradient-to-r from-black/85 via-black/60 to-black/40" />
-                        <div className="absolute -top-24 -right-24 w-80 h-80 rounded-full bg-amber-400/15 blur-2xl" />
-                        <div className="absolute -bottom-24 right-1/4 w-72 h-72 rounded-full bg-red-600/10 blur-2xl" />
-
-                        {/* Lightweight GPU-friendly stippled canvas mesh texture */}
-                        <div
-                          className="absolute inset-0 opacity-15"
-                          style={{
-                            backgroundImage: 'radial-gradient(rgba(255,255,255,0.28) 1px, transparent 1px)',
-                            backgroundSize: '10px 10px'
-                          }}
-                        />
-
-                        {/* Subtle Architectural Stroke Lines */}
-                        <svg className="absolute right-0 top-0 h-full w-1/2 opacity-20 text-amber-300 pointer-events-none" viewBox="0 0 400 300" fill="none">
-                          <path d="M50 280 L350 40" stroke="currentColor" strokeWidth="1.5" strokeDasharray="6 4" />
-                          <circle cx="350" cy="40" r="4" fill="currentColor" />
-                          <circle cx="50" cy="280" r="3" fill="currentColor" />
-                        </svg>
-                      </>
-                    ) : (
-                      <>
-                        {/* Normal Solid/Gradient Ambient Glow Spheres */}
-                        <div className="absolute -top-24 -right-24 w-96 h-96 rounded-full bg-white/10 blur-3xl" />
-                        <div className="absolute -bottom-24 right-1/4 w-80 h-80 rounded-full bg-amber-400/10 blur-3xl" />
-
-                        {/* Normal Solid Design 1: Circuit Vectors */}
-                        {poster.solidPattern === 'circuit' && (
-                          <svg className="absolute right-0 top-0 h-full w-2/3 opacity-20 text-amber-300" viewBox="0 0 600 400" fill="none">
-                            <path d="M100,50 H300 L350,100 H550" stroke="currentColor" strokeWidth="2" strokeDasharray="6 6" />
-                            <path d="M50,150 H250 L300,200 H600" stroke="currentColor" strokeWidth="2.5" />
-                            <path d="M150,280 H350 L400,330 H580" stroke="currentColor" strokeWidth="1.5" />
-                            <circle cx="350" cy="100" r="6" fill="currentColor" />
-                            <circle cx="300" cy="200" r="8" fill="currentColor" />
-                            <circle cx="400" cy="330" r="5" fill="currentColor" />
-                            <circle cx="550" cy="100" r="4" fill="currentColor" />
-                            <rect x="420" y="80" width="40" height="40" rx="8" stroke="currentColor" strokeWidth="2" fill="none" />
-                            <rect x="220" y="240" width="60" height="30" rx="6" stroke="currentColor" strokeWidth="1.5" fill="none" />
-                          </svg>
-                        )}
-
-                        {/* Normal Solid Design 2: Structural Blueprint Grid & Truss */}
-                        {poster.solidPattern === 'blueprint' && (
-                          <svg className="absolute right-0 top-0 h-full w-2/3 opacity-20 text-amber-400" viewBox="0 0 600 400" fill="none">
-                            <line x1="100" y1="380" x2="500" y2="40" stroke="currentColor" strokeWidth="2" />
-                            <line x1="180" y1="380" x2="580" y2="40" stroke="currentColor" strokeWidth="2" />
-                            <line x1="100" y1="380" x2="180" y2="380" stroke="currentColor" strokeWidth="2" />
-                            <line x1="200" y1="300" x2="280" y2="300" stroke="currentColor" strokeWidth="1.5" />
-                            <line x1="300" y1="210" x2="380" y2="210" stroke="currentColor" strokeWidth="1.5" />
-                            <line x1="400" y1="130" x2="480" y2="130" stroke="currentColor" strokeWidth="1.5" />
-                            <path d="M50 50h500M50 120h500M50 190h500M50 260h500M50 330h500" stroke="currentColor" strokeWidth="0.75" strokeDasharray="4 4" />
-                            <path d="M120 20v360M240 20v360M360 20v360M480 20v360" stroke="currentColor" strokeWidth="0.75" strokeDasharray="4 4" />
-                          </svg>
-                        )}
-
-                        {/* Normal Solid Design 3: Waterproof Shield Waves */}
-                        {poster.solidPattern === 'waterproof' && (
-                          <svg className="absolute right-0 top-0 h-full w-2/3 opacity-25 text-emerald-300" viewBox="0 0 600 400" fill="none">
-                            <path d="M0,200 C150,150 250,280 400,220 C500,180 550,260 600,240" stroke="currentColor" strokeWidth="3" />
-                            <path d="M0,240 C120,200 280,320 420,260 C520,220 570,300 600,280" stroke="currentColor" strokeWidth="2" strokeDasharray="8 6" />
-                            <polygon points="450,80 490,105 490,150 450,175 410,150 410,105" stroke="currentColor" strokeWidth="2" fill="none" />
-                            <polygon points="530,130 570,155 570,200 530,225 490,200 490,155" stroke="currentColor" strokeWidth="1.5" fill="none" />
-                            <polygon points="370,130 410,155 410,200 370,225 330,200 330,155" stroke="currentColor" strokeWidth="1.5" fill="none" />
-                          </svg>
-                        )}
-
-                        {/* Normal Solid Design 4: Lighting Halos */}
-                        {poster.solidPattern === 'lighting' && (
-                          <svg className="absolute right-0 top-0 h-full w-2/3 opacity-25 text-indigo-300" viewBox="0 0 600 400" fill="none">
-                            <circle cx="480" cy="120" r="140" stroke="currentColor" strokeWidth="1" strokeDasharray="4 4" />
-                            <circle cx="480" cy="120" r="90" stroke="currentColor" strokeWidth="1.5" />
-                            <circle cx="480" cy="120" r="40" stroke="currentColor" strokeWidth="2" />
-                            <circle cx="480" cy="120" r="12" fill="currentColor" />
-                            <path d="M480 120 L250 380" stroke="currentColor" strokeWidth="1.5" strokeDasharray="6 6" />
-                            <path d="M480 120 L580 380" stroke="currentColor" strokeWidth="1.5" strokeDasharray="6 6" />
-                          </svg>
-                        )}
-
-                        {/* Normal Solid Design 5: Woodworking Caliper & Grain */}
-                        {poster.solidPattern === 'woodwork' && (
-                          <svg className="absolute right-0 top-0 h-full w-2/3 opacity-20 text-amber-300" viewBox="0 0 600 400" fill="none">
-                            <path d="M200 50 Q450 150 480 380" stroke="currentColor" strokeWidth="2" />
-                            <path d="M250 50 Q480 170 510 380" stroke="currentColor" strokeWidth="1.5" />
-                            <path d="M300 50 Q510 190 540 380" stroke="currentColor" strokeWidth="1.5" />
-                            <rect x="380" y="100" width="80" height="120" rx="10" stroke="currentColor" strokeWidth="2" fill="none" />
-                            <circle cx="400" cy="125" r="4" fill="currentColor" />
-                            <circle cx="400" cy="195" r="4" fill="currentColor" />
-                          </svg>
-                        )}
-                      </>
-                    )}
-                  </div>
-
-                  {/* Poster Content */}
-                  <div className="relative z-10 w-full flex flex-col justify-between gap-2 sm:gap-3">
-                    <div className="max-w-2xl sm:max-w-3xl space-y-2 sm:space-y-3">
-                      {/* Header Tagline or Author Indicator */}
-                      <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold tracking-wide text-amber-300/95">
-                        {poster.type === 'quote' ? (
-                          <span className="italic">✦ {poster.quoteAuthor}</span>
-                        ) : (
-                          <span>● {poster.tagline}</span>
-                        )}
-                      </div>
-
-                      <h2 className="text-xl sm:text-3xl md:text-4xl font-black tracking-tight leading-tight drop-shadow-sm font-serif line-clamp-2">
-                        {poster.title}
-                      </h2>
-                      <p className="text-xs sm:text-sm md:text-base text-slate-100/90 max-w-xl sm:max-w-2xl leading-relaxed font-medium line-clamp-2">
-                        {poster.subtitle}
-                      </p>
-                    </div>
-                    <div className="pt-1.5 sm:pt-2 w-full flex flex-wrap items-center justify-end gap-3">
-                      <Link
-                        to={poster.link}
-                        tabIndex={isActive ? 0 : -1}
-                        className="group/btn relative overflow-hidden inline-flex items-center gap-2 px-4 sm:px-5 py-2 sm:py-2.5 rounded-2xl bg-gradient-to-b from-white/30 via-white/18 to-white/10 hover:from-white/38 hover:via-cyan-100/22 hover:to-emerald-200/18 text-white font-bold text-xs sm:text-sm backdrop-blur-xl backdrop-saturate-150 border border-white/50 hover:border-white/75 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.72),inset_0_-2px_6px_rgba(255,255,255,0.12),0_8px_24px_rgba(0,0,0,0.22)] hover:shadow-[inset_0_1.5px_1.5px_rgba(255,255,255,0.85),inset_0_-2px_8px_rgba(56,189,248,0.25),0_10px_28px_rgba(14,165,233,0.25)] transition-all duration-300 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
-                      >
-                        <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-[50%] bg-gradient-to-b from-white/50 via-white/15 to-transparent rounded-t-2xl" />
-                        <span aria-hidden="true" className="pointer-events-none absolute inset-x-3 bottom-0 h-[28%] bg-gradient-to-t from-sky-300/25 via-emerald-300/10 to-transparent rounded-b-2xl" />
-                        <span className="relative z-10 drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]">{poster.ctaText}</span>
-                        <ChevronRight className="relative z-10 w-4 h-4 text-white/95 transition-transform duration-200 group-hover/btn:translate-x-0.5 drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]" />
-                      </Link>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+        <HeroPosterCarousel />
 
         {/* =====================================================================
             ROW 2: PRODUCTS CATEGORY (Compact Grid - 6 Per Row, Centered Last Row)
@@ -964,7 +1062,7 @@ export const HomePage = React.memo(({
               <div className="w-36 sm:w-44 shrink-0 flex flex-col">
                 <Link
                   to="/construction"
-                  className="h-full min-h-[250px] flex flex-col items-center justify-center rounded-2xl border border-slate-100/80 bg-white p-4 shadow-2xs hover:shadow-sm hover:border-blue-300 group transition-all cursor-pointer text-center"
+                  className="h-full min-h-[250px] flex flex-col items-center justify-center rounded-2xl border border-slate-100/80 bg-white p-4 shadow-2xs hover:shadow-sm hover:border-blue-300 group transition-[box-shadow,border-color] duration-200 cursor-pointer text-center"
                 >
                   <div className="w-10 h-10 rounded-full bg-blue-50 group-hover:bg-blue-100 flex items-center justify-center mb-2 transition-colors">
                     <ChevronRight className="w-5 h-5 text-blue-600 group-hover:translate-x-0.5 transition-transform" />
@@ -981,11 +1079,11 @@ export const HomePage = React.memo(({
         {/* =====================================================================
             ROW 6: BRAND NAMES WE ARE SELLING (Official Logos & Liquid Glass Showcase)
             ===================================================================== */}
-        <section id="row-7-brands" className="space-y-4 sm:space-y-6 pt-2">
+        <section id="row-7-brands" className="space-y-4 sm:space-y-6 pt-2 content-auto">
           {/* Centered Heading & Subtitle */}
           <div className="text-center max-w-2xl mx-auto space-y-2 px-2">
             {/* Header Badge */}
-            <div className="inline-flex items-center justify-center gap-1.5 px-3 py-1 rounded-full bg-gradient-to-r from-amber-500/15 via-amber-400/20 to-amber-500/15 text-amber-900 border border-amber-300/60 shadow-[inset_0_1px_1px_rgba(255,255,255,0.8)] backdrop-blur-md text-[10px] sm:text-xs font-bold uppercase tracking-wider">
+            <div className="inline-flex items-center justify-center gap-1.5 px-3 py-1 rounded-full bg-gradient-to-r from-amber-500/15 via-amber-400/20 to-amber-500/15 text-amber-900 border border-amber-300/60 shadow-[inset_0_1px_1px_rgba(255,255,255,0.8)] text-[10px] sm:text-xs font-bold uppercase tracking-wider">
               <Award className="w-3.5 h-3.5 text-amber-700 shrink-0" />
               <span>100% Authorized OEM Sourcing</span>
             </div>
@@ -1004,7 +1102,7 @@ export const HomePage = React.memo(({
               <Link
                 key={`grid-${brand.id}`}
                 to={brand.targetRoute}
-                className="group p-2 sm:p-2.5 rounded-xl bg-white/70 hover:bg-white hover:shadow-sm transition-all duration-200 active:scale-95 flex flex-col items-center justify-center text-center cursor-pointer border-0 shadow-none min-h-[48px]"
+                className="group p-2 sm:p-2.5 rounded-xl bg-white/70 hover:bg-white hover:shadow-sm transition-[transform,background-color,box-shadow] duration-200 active:scale-95 flex flex-col items-center justify-center text-center cursor-pointer border-0 shadow-none min-h-[48px]"
                 aria-label={`Explore official ${brand.name} products`}
               >
                 {/* Official Logo Display */}
@@ -1020,50 +1118,14 @@ export const HomePage = React.memo(({
             ))}
           </div>
 
-          {/* Continuous Slow-Moving Logo Carousel with Liquid Glass Border & Sheen (Decorative marquee hidden from screen readers/tab order to prevent focus trap) */}
-          <div
-            className="-mx-4 sm:-mx-6 relative overflow-hidden py-3 sm:py-3.5 bg-gradient-to-r from-white/95 via-amber-50/30 to-white/95 backdrop-blur-md rounded-none border-y border-x-0 border-amber-200/60 shadow-[inset_0_1px_2px_rgba(255,255,255,0.9),0_2px_8px_rgba(0,0,0,0.03)]"
-            aria-hidden="true"
-          >
-            <span className="pointer-events-none absolute inset-x-0 top-0 h-[40%] bg-gradient-to-b from-white/60 to-transparent z-5" />
-            <div className="absolute left-0 top-0 bottom-0 w-12 sm:w-16 bg-gradient-to-r from-white via-white/80 to-transparent z-10 pointer-events-none" />
-            <div className="absolute right-0 top-0 bottom-0 w-12 sm:w-16 bg-gradient-to-l from-white via-white/80 to-transparent z-10 pointer-events-none" />
-
-            <div className="animate-marquee-slow flex items-center gap-6 sm:gap-8 whitespace-nowrap">
-              {OFFICIAL_BRANDS.map((brand) => (
-                <Link
-                  key={`marquee-1-${brand.id}`}
-                  to={brand.targetRoute}
-                  tabIndex={-1}
-                  className="inline-flex items-center gap-3 px-3 py-1 hover:opacity-80 transition-opacity cursor-pointer select-none shrink-0"
-                >
-                  <div className="shrink-0 flex items-center justify-center max-w-[110px] sm:max-w-[130px]">
-                    {brand.renderLogo()}
-                  </div>
-                </Link>
-              ))}
-
-              {/* Duplicate array for continuous infinite scroll */}
-              {OFFICIAL_BRANDS.map((brand) => (
-                <Link
-                  key={`marquee-2-${brand.id}`}
-                  to={brand.targetRoute}
-                  tabIndex={-1}
-                  className="inline-flex items-center gap-3 px-3 py-1 hover:opacity-80 transition-opacity cursor-pointer select-none shrink-0"
-                >
-                  <div className="shrink-0 flex items-center justify-center max-w-[110px] sm:max-w-[130px]">
-                    {brand.renderLogo()}
-                  </div>
-                </Link>
-              ))}
-            </div>
-          </div>
+          {/* Continuous Slow-Moving Logo Carousel (Visibility-Aware Auto-Pause) */}
+          <BrandLogoMarquee />
         </section>
 
         {/* =====================================================================
             ROW 9: POSTERS (Secondary Promo Banners)
             ===================================================================== */}
-        <section id="row-9-posters" className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
+        <section id="row-9-posters" className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6 content-auto">
           {/* Banner 1: Bulk Contractor Project */}
           <div className="relative overflow-hidden rounded-2xl p-6 bg-gradient-to-br from-amber-600 via-amber-700 to-amber-900 text-white flex flex-col justify-between space-y-4 border border-amber-400/40 shadow-[inset_0_2px_4px_rgba(255,255,255,0.4),inset_0_-2px_6px_rgba(0,0,0,0.3),0_6px_20px_rgba(180,83,9,0.25)] transition-all duration-300 hover:shadow-[inset_0_2px_6px_rgba(255,255,255,0.5),inset_0_-2px_6px_rgba(0,0,0,0.35),0_10px_26px_rgba(180,83,9,0.35)]">
             {/* Top Specular Liquid Glass Sheen */}

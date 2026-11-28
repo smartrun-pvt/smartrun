@@ -6,6 +6,10 @@ import {
   isOtpCodePermitted,
   evaluateLoginAttempt
 } from './authSecurity';
+import {
+  isInternalPhoneEmail,
+  shouldRedirectToLoginOnRefreshFailure
+} from './phoneSessionSecurity';
 
 describe('SmartRun Auth Security', () => {
   test('isLegitimateEmail rejects malformed or disposable emails', () => {
@@ -50,5 +54,36 @@ describe('SmartRun Auth Security', () => {
     const res5 = evaluateLoginAttempt(rec, 5, 60000);
     expect(res5.isLocked).toBe(true);
     expect(res5.remainingLockoutSec).toBeGreaterThan(0);
+  });
+
+  test('isInternalPhoneEmail strictly identifies @girirajpower.internal phone accounts', () => {
+    expect(isInternalPhoneEmail('p9876543210@girirajpower.internal')).toBe(true);
+    expect(isInternalPhoneEmail('phone_9876543210@girirajpower.internal')).toBe(true);
+    expect(isInternalPhoneEmail('user@gmail.com')).toBe(false);
+    expect(isInternalPhoneEmail('p9876543210@girirajpower.internal.evil.com')).toBe(false);
+  });
+
+  test('shouldRedirectToLoginOnRefreshFailure redirects expired sessions but spares guests and offline blips', () => {
+    expect(
+      shouldRedirectToLoginOnRefreshFailure({
+        hadSavedSession: true,
+        isLoggingOut: false,
+        error: new Error('Invalid Refresh Token')
+      })
+    ).toBe(true);
+    expect(
+      shouldRedirectToLoginOnRefreshFailure({
+        hadSavedSession: false,
+        isLoggingOut: false,
+        error: new Error('Auth session missing')
+      })
+    ).toBe(false);
+    expect(
+      shouldRedirectToLoginOnRefreshFailure({
+        hadSavedSession: true,
+        isLoggingOut: false,
+        error: new Error('Failed to fetch')
+      })
+    ).toBe(false);
   });
 });

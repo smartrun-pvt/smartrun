@@ -5,6 +5,7 @@ import { KolkataArea, SavedAddress, UserProfile, Product } from '../types';
 import { detectQueryCategory, searchAllProducts } from '../utils/searchHelper';
 import { isConstructionProduct } from '../utils/categoryHelper';
 import { hapticLight, hapticSelection } from '../utils/haptics';
+import { prefetchRouteChunk } from '../utils/routePrefetch';
 
 interface HeaderProps {
   currentArea: KolkataArea;
@@ -379,6 +380,8 @@ export const Header = React.memo(({
                 {/* User Profile / Login Button */}
                 <button
                   id="user-profile-avatar-btn"
+                  onPointerDown={() => { void prefetchRouteChunk(isLoggedIn ? 'profile' : 'login'); }}
+                  onMouseEnter={() => { void prefetchRouteChunk(isLoggedIn ? 'profile' : 'login'); }}
                   onClick={() => {
                     if (isLoggedIn) {
                       onTabChange('profile');
@@ -386,7 +389,7 @@ export const Header = React.memo(({
                       onOpenAuth();
                     }
                   }}
-                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 transition-all hover:shadow-2xs active:scale-95 cursor-pointer overflow-hidden relative"
+                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 transition-[transform,background-color,box-shadow] hover:shadow-2xs active:scale-95 cursor-pointer overflow-hidden relative"
                   title={isLoggedIn ? `Account: ${accountDisplayLabel} (Click to open Profile)` : 'Sign in / Sign up'}
                   aria-label={isLoggedIn ? `Profile: ${accountDisplayLabel}` : 'Sign in'}
                 >

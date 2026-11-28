@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, startTransition, Suspense } from 'react';
 import { flushSync } from 'react-dom';
 import { Routes, Route, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { MotionConfig } from 'motion/react';
@@ -18,21 +18,42 @@ import { FloatingBottomNav } from './components/FloatingBottomNav';
 import { FloatingLiveOrderButton, isProfileOrSubpage } from './components/orders/FloatingLiveOrderButton';
 import { SEOHead } from './components/SEOHead';
 import { lazyWithRetry } from './utils/lazyWithRetry';
+import { registerRoutePrefetchers, scheduleIdlePrefetch } from './utils/routePrefetch';
+
+const loadLoginPage = () => import('./components/LoginPage').then((m) => ({ default: m.LoginPage }));
+const loadProfileView = () => import('./components/ProfileView').then((m) => ({ default: m.ProfileView }));
+const loadCartView = () => import('./components/CartView').then((m) => ({ default: m.CartView }));
+const loadOrderHistoryView = () => import('./components/OrderHistoryView').then((m) => ({ default: m.OrderHistoryView }));
+const loadElectricalListingPage = () => import('./components/electrical/ElectricalListingPage').then((m) => ({ default: m.ElectricalListingPage }));
+const loadProductDetailPage = () => import('./components/electrical/ProductDetailPage').then((m) => ({ default: m.ProductDetailPage }));
+const loadConstructionPage = () => import('./components/ConstructionPage').then((m) => ({ default: m.ConstructionPage }));
+const loadTechniciansPage = () => import('./components/technicians/TechniciansPage').then((m) => ({ default: m.TechniciansPage }));
+
+registerRoutePrefetchers({
+  electrical: loadElectricalListingPage,
+  construction: loadConstructionPage,
+  technicians: loadTechniciansPage,
+  cart: loadCartView,
+  profile: loadProfileView,
+  product: loadProductDetailPage,
+  orders: loadOrderHistoryView,
+  login: loadLoginPage
+});
 
 const LocationModal = lazyWithRetry(() => import('./components/LocationModal').then((m) => ({ default: m.LocationModal })));
-const LoginPage = lazyWithRetry(() => import('./components/LoginPage').then((m) => ({ default: m.LoginPage })));
+const LoginPage = lazyWithRetry(loadLoginPage);
 const PersonalInfoPage = lazyWithRetry(() => import('./components/PersonalInfoPage').then((m) => ({ default: m.PersonalInfoPage })));
-const ProfileView = lazyWithRetry(() => import('./components/ProfileView').then((m) => ({ default: m.ProfileView })));
+const ProfileView = lazyWithRetry(loadProfileView);
 const ProductDetailModal = lazyWithRetry(() => import('./components/ProductDetailModal').then((m) => ({ default: m.ProductDetailModal })));
-const CartView = lazyWithRetry(() => import('./components/CartView').then((m) => ({ default: m.CartView })));
+const CartView = lazyWithRetry(loadCartView);
 const MapsGroundingAssistant = lazyWithRetry(() => import('./components/MapsGroundingAssistant').then((m) => ({ default: m.MapsGroundingAssistant })));
-const OrderHistoryView = lazyWithRetry(() => import('./components/OrderHistoryView').then((m) => ({ default: m.OrderHistoryView })));
+const OrderHistoryView = lazyWithRetry(loadOrderHistoryView);
 const LegalView = lazyWithRetry(() => import('./components/LegalViews').then((m) => ({ default: m.LegalView })));
 const ResetPassword = lazyWithRetry(() => import('./components/ResetPassword').then((m) => ({ default: m.ResetPassword })));
-const ElectricalListingPage = lazyWithRetry(() => import('./components/electrical/ElectricalListingPage').then((m) => ({ default: m.ElectricalListingPage })));
-const ProductDetailPage = lazyWithRetry(() => import('./components/electrical/ProductDetailPage').then((m) => ({ default: m.ProductDetailPage })));
-const ConstructionPage = lazyWithRetry(() => import('./components/ConstructionPage').then((m) => ({ default: m.ConstructionPage })));
-const TechniciansPage = lazyWithRetry(() => import('./components/technicians/TechniciansPage').then((m) => ({ default: m.TechniciansPage })));
+const ElectricalListingPage = lazyWithRetry(loadElectricalListingPage);
+const ProductDetailPage = lazyWithRetry(loadProductDetailPage);
+const ConstructionPage = lazyWithRetry(loadConstructionPage);
+const TechniciansPage = lazyWithRetry(loadTechniciansPage);
 const TechnicianDetailPage = lazyWithRetry(() => import('./components/technicians/TechnicianDetailPage').then((m) => ({ default: m.TechnicianDetailPage })));
 const InstallAppModal = lazyWithRetry(() => import('./components/InstallAppModal').then((m) => ({ default: m.InstallAppModal })));
 import { DeviceLocationPromptModal } from './components/DeviceLocationPromptModal';
@@ -83,6 +104,7 @@ import {
   setActiveUserScope,
   getStoredAddresses,
   signOutUser,
+  clearUserProfile,
   isUserLoggingOut,
   USER_PROFILE_STORAGE_KEY
 } from './services/supabaseService';
@@ -98,10 +120,11 @@ import { initPushNotifications, syncStoredPushTokenToSupabase } from './services
 import { showToast } from './utils/toast';
 import { sanitizeCustomerName } from './utils/nameHelper';
 import { isNativePhoneApp } from './utils/platformDetection';
-import { fetchServerCurrentUser, syncServerSession, serverLogout } from './services/serverAuthService';
+import { fetchServerCurrentUser, syncServerSession, serverLogout, clearServerAuthToken } from './services/serverAuthService';
 import { attachSafeAreaListeners, syncSafeAreaCssVariables } from './utils/safeArea';
 import { navigateBackSafely, recordAppRouteVisit } from './utils/navigationHistory';
 import { buildLoginRedirectUrl } from './utils/guestAccessPolicy';
+import { SESSION_EXPIRED_EVENT, shouldRedirectToLoginOnRefreshFailure } from './utils/phoneSessionSecurity';
 
 export default function App() {
   const navigate = useNavigate();
@@ -371,7 +394,13 @@ export default function App() {
       (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
     )[0];
   }, [orders]);
-  const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>(() => getStoredAddresses());
+  const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>(() => {
+    const savedProf = getSavedUserProfile();
+    if (!savedProf?.id) return [];
+    const bootScope = `uid_${savedProf.id}`;
+    setActiveUserScope(bootScope);
+    return getStoredAddresses(bootScope);
+  });
 
   // User Profile
   const [userProfile, setUserProfile] = useState<UserProfile | null>(() => getSavedUserProfile());
@@ -494,15 +523,46 @@ export default function App() {
             const now = Math.floor(Date.now() / 1000);
             const exp = data.session.expires_at || 0;
             if (exp > 0 && exp <= now + 120) {
-              supabase.auth.refreshSession().catch(() => {});
+              supabase.auth.refreshSession().then((res) => {
+                if (
+                  !res.data?.session &&
+                  exp <= now &&
+                  shouldRedirectToLoginOnRefreshFailure({
+                    hadSavedSession: true,
+                    isLoggingOut: isLoggingOutRef.current || isUserLoggingOut(),
+                    error: res.error || new Error('Session expired')
+                  })
+                ) {
+                  handleExpiredSessionRedirect();
+                }
+              }).catch(() => {});
             }
           }
         }).catch(() => {});
       }
     };
 
+    const handleExpiredSessionRedirect = () => {
+      if (isLoggingOutRef.current || isUserLoggingOut()) return;
+      clearUserProfile();
+      clearServerAuthToken();
+      activeUserIdRef.current = null;
+      setActiveUserScope(null);
+      setUserProfile(null);
+      setUserPhone(null);
+      setUserName('');
+      setOrders([]);
+      setSavedAddresses([]);
+      setCartItems(getLocalCartItems());
+      setupUserSubscriptions();
+      if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+        navigate('/login', { replace: true });
+      }
+    };
+
     document.addEventListener('visibilitychange', syncProfileOnFocus);
     window.addEventListener('focus', syncProfileOnFocus);
+    window.addEventListener(SESSION_EXPIRED_EVENT, handleExpiredSessionRedirect);
 
     // Fast path: If there is no stored session and no oauth tokens in URL, unlock loading immediately (zero delay)
     const hasStoredAuth =
@@ -526,7 +586,7 @@ export default function App() {
     }, 1500);
 
     // Initial session check
-    getInitialAuthSession().then(({ session, user }) => {
+    getInitialAuthSession().then(({ session, user, sessionExpired }) => {
       if (isLoggingOutRef.current || isUserLoggingOut()) return;
       if (user) {
         const userMeta = user.user_metadata || {};
@@ -631,6 +691,8 @@ export default function App() {
         setUserName(name);
         setupUserSubscriptions(user.id);
         syncStoredPushTokenToSupabase(effectiveUserId || user.id);
+      } else if (sessionExpired) {
+        handleExpiredSessionRedirect();
       } else {
         if (!isLoggingOutRef.current && !isUserLoggingOut()) {
           const saved = getSavedUserProfile();
@@ -892,6 +954,7 @@ export default function App() {
       supabase.removeChannel(prodChannel);
       document.removeEventListener('visibilitychange', syncProfileOnFocus);
       window.removeEventListener('focus', syncProfileOnFocus);
+      window.removeEventListener(SESSION_EXPIRED_EVENT, handleExpiredSessionRedirect);
       if (unsubscribeOrdersRef.current) unsubscribeOrdersRef.current();
       if (unsubscribeAddressesRef.current) unsubscribeAddressesRef.current();
       if (unsubscribeProfileRef.current) unsubscribeProfileRef.current();
@@ -1103,31 +1166,58 @@ export default function App() {
           }
         } catch {}
         supabase.auth.getSession().then(({ data }) => {
+          const expireAndRedirectToLogin = () => {
+            if (isLoggingOutRef.current || isUserLoggingOut()) return;
+            clearUserProfile();
+            clearServerAuthToken();
+            activeUserIdRef.current = null;
+            setActiveUserScope(null);
+            setUserProfile(null);
+            setUserPhone(null);
+            setUserName('');
+            if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+              navigate('/login', { replace: true });
+            }
+          };
+
           if (data?.session) {
             try {
               localStorage.removeItem('smartrun_oauth_target');
               sessionStorage.removeItem('smartrun_oauth_target');
             } catch {}
-            // If token is expiring or expired, refresh it silently in background
+            // If token is expiring or expired, refresh strictly via stored refresh token
             const now = Math.floor(Date.now() / 1000);
             const exp = data.session.expires_at || 0;
             if (exp > 0 && exp <= now + 120) {
-              supabase.auth.refreshSession().catch(() => {});
+              supabase.auth.refreshSession().then((res) => {
+                if (
+                  !res.data?.session &&
+                  exp <= now &&
+                  shouldRedirectToLoginOnRefreshFailure({
+                    hadSavedSession: true,
+                    isLoggingOut: isLoggingOutRef.current || isUserLoggingOut(),
+                    error: res.error || new Error('Refresh token expired')
+                  })
+                ) {
+                  expireAndRedirectToLogin();
+                }
+              }).catch(() => {});
             }
           } else {
-            // Attempt silent session refresh if session became inactive while app was suspended
+            // Renew strictly via stored refresh token; if that fails for a logged-in user, send to /login for fresh OTP
+            const saved = getSavedUserProfile();
+            const hadSavedSession = Boolean(saved?.id || activeUserIdRef.current);
+            if (!hadSavedSession) return;
             supabase.auth.refreshSession().then((res) => {
-              if (!res.data?.session) {
-                const saved = getSavedUserProfile();
-                if (saved?.phone && !isUserLoggingOut() && !isLoggingOutRef.current) {
-                  const clean10 = saved.phone.replace(/\D/g, '').slice(-10);
-                  if (clean10.length === 10) {
-                    supabase.auth.signInWithPassword({
-                      email: `p${clean10}@girirajpower.internal`,
-                      password: `GirirajPower@${clean10}#2026`
-                    }).catch(() => {});
-                  }
-                }
+              if (
+                !res.data?.session &&
+                shouldRedirectToLoginOnRefreshFailure({
+                  hadSavedSession,
+                  isLoggingOut: isLoggingOutRef.current || isUserLoggingOut(),
+                  error: res.error || new Error('Refresh token expired')
+                })
+              ) {
+                expireAndRedirectToLogin();
               }
             }).catch(() => {});
           }
@@ -1384,9 +1474,24 @@ export default function App() {
   const cartCount = useMemo(() => cartItems.reduce((acc, item) => acc + item.quantity, 0), [cartItems]);
   const cartTotal = useMemo(() => cartItems.reduce((acc, item) => acc + (item.product.price * item.quantity), 0), [cartItems]);
 
+  // Warm primary lazy route chunks during idle slices after first paint for instant tab switches
+  useEffect(() => {
+    return scheduleIdlePrefetch(['electrical', 'construction', 'technicians', 'cart', 'product'], {
+      initialDelayMs: 900,
+      stepDelayMs: 200
+    });
+  }, []);
+
   const handleOpenLocationModal = useCallback(() => setIsLocationModalOpen(true), []);
-  const handleOpenCart = useCallback(() => navigate('/cart'), [navigate]);
-  const handleOpenProfile = useCallback(() => navigate('/profile'), [navigate]);
+  const handleOpenCart = useCallback(() => {
+    startTransition(() => navigate('/cart'));
+  }, [navigate]);
+  const handleOpenProfile = useCallback(() => {
+    startTransition(() => navigate('/profile'));
+  }, [navigate]);
+  const handleOpenLiveOrder = useCallback(() => {
+    startTransition(() => navigate('/live-order'));
+  }, [navigate]);
   const handleOpenAiAssistant = useCallback(() => setIsAiAssistantOpen(true), []);
   const handleOpenInstallApp = useCallback(() => setIsInstallModalOpen(true), []);
   const handleOpenQuickView = useCallback((prod: Product) => {
@@ -1394,13 +1499,15 @@ export default function App() {
     trackProductView(prod);
   }, []);
   const handleNavigateHomeCategory = useCallback((categoryName: string) => {
-    if (categoryName.toLowerCase().includes('wire') || categoryName.toLowerCase().includes('switch') || categoryName.toLowerCase().includes('electric')) {
-      setActiveCategory('electrical');
-      navigate('/electrical');
-    } else {
-      setActiveCategory('construction');
-      navigate('/construction');
-    }
+    startTransition(() => {
+      if (categoryName.toLowerCase().includes('wire') || categoryName.toLowerCase().includes('switch') || categoryName.toLowerCase().includes('electric')) {
+        setActiveCategory('electrical');
+        navigate('/electrical');
+      } else {
+        setActiveCategory('construction');
+        navigate('/construction');
+      }
+    });
   }, [navigate]);
 
   const handleAddToCart = useCallback((product: Product, quantityToAdd: number = 1) => {
@@ -1488,7 +1595,7 @@ export default function App() {
     });
   }, []);
 
-  const handleRemoveCartItem = (productId: string, color?: string) => {
+  const handleRemoveCartItem = useCallback((productId: string, color?: string) => {
     const prodIdStr = String(productId);
     hapticWarning();
     removeCartItemFromSupabase(prodIdStr).catch(() => {});
@@ -1509,15 +1616,15 @@ export default function App() {
           )
       );
     });
-  };
+  }, []);
 
-  const handleClearCart = () => {
+  const handleClearCart = useCallback(() => {
     hapticWarning();
     clearCartInSupabase().catch(() => {});
     setCartItems([]);
-  };
+  }, []);
 
-  const handleUpdateItemColor = (productId: string, oldColor: string | undefined, newColor: string) => {
+  const handleUpdateItemColor = useCallback((productId: string, oldColor: string | undefined, newColor: string) => {
     const prodIdStr = String(productId);
     setCartItems((prev) => {
       const existingNewColorIndex = prev.findIndex(
@@ -1562,47 +1669,51 @@ export default function App() {
       }
       return updated;
     });
-  };
+  }, []);
 
-  // Header Tab change handler with react-router navigation
-  const handleTabChange = (tab: string) => {
-    if (tab === 'home') {
-      navigate('/');
-    } else if (tab === 'electrical') {
-      navigate('/electrical');
-    } else if (tab === 'construction') {
-      navigate('/construction');
-    } else if (tab === 'technicians' || tab === 'technician') {
-      navigate('/technicians');
-    } else if (tab === 'services' || tab === 'wiring') {
-      navigate('/electrical');
-    } else if (tab === 'orders') {
-      navigate('/orders');
-    } else if (tab === 'profile') {
-      navigate('/profile');
-    } else if (tab === 'cart') {
-      navigate('/cart');
-    } else if (tab === 'privacy') {
-      navigate('/privacy');
-    } else if (tab === 'terms') {
-      navigate('/terms');
-    }
-  };
+  // Header & BottomNav Tab change handler with non-blocking React transition
+  const handleTabChange = useCallback((tab: string) => {
+    startTransition(() => {
+      if (tab === 'home') {
+        navigate('/');
+      } else if (tab === 'electrical') {
+        navigate('/electrical');
+      } else if (tab === 'construction') {
+        navigate('/construction');
+      } else if (tab === 'technicians' || tab === 'technician') {
+        navigate('/technicians');
+      } else if (tab === 'services' || tab === 'wiring') {
+        navigate('/electrical');
+      } else if (tab === 'orders') {
+        navigate('/orders');
+      } else if (tab === 'profile') {
+        navigate('/profile');
+      } else if (tab === 'cart') {
+        navigate('/cart');
+      } else if (tab === 'privacy') {
+        navigate('/privacy');
+      } else if (tab === 'terms') {
+        navigate('/terms');
+      }
+    });
+  }, [navigate]);
 
-  const handleCategorySelect = (cat: string) => {
+  const handleCategorySelect = useCallback((cat: string) => {
     hapticLight();
-    setActiveCategory(cat);
-    if (cat === 'electrical') {
-      navigate('/electrical');
-    } else if (cat === 'construction') {
-      navigate('/construction');
-    } else {
-      navigate('/');
-    }
-  };
+    startTransition(() => {
+      setActiveCategory(cat);
+      if (cat === 'electrical') {
+        navigate('/electrical');
+      } else if (cat === 'construction') {
+        navigate('/construction');
+      } else {
+        navigate('/');
+      }
+    });
+  }, [navigate]);
 
   // Pull-to-refresh handler: refreshes live catalog, orders, profile & offline sync queue
-  const handleRefreshAll = async () => {
+  const handleRefreshAll = useCallback(async () => {
     try {
       const promises: Promise<any>[] = [
         fetchProductsFromSupabase().then((data) => {
@@ -1617,10 +1728,11 @@ export default function App() {
         retryPendingSync()
       ];
 
-      if (userProfile?.id) {
+      const currentUserId = activeUserIdRef.current;
+      if (currentUserId) {
         promises.push(
-          fetchUserProfileFromSupabase(userProfile.id).then((cloudProf) => {
-            if (cloudProf) {
+          fetchUserProfileFromSupabase(currentUserId).then((cloudProf) => {
+            if (cloudProf && !isLoggingOutRef.current && activeUserIdRef.current === currentUserId) {
               setUserProfile((prev) => ({ ...prev, ...cloudProf }));
             }
           })
@@ -1632,7 +1744,7 @@ export default function App() {
     } catch (err) {
       console.warn('Pull-to-refresh sync error:', err);
     }
-  };
+  }, []);
 
   const handleAuthSuccess = (phone: string, name: string, email?: string, userObj?: any, options?: { isNewRegistration?: boolean }) => {
     isLoggingOutRef.current = false;
@@ -1891,9 +2003,10 @@ export default function App() {
                 onAddToCart={handleAddToCart}
                 onUpdateQuantity={handleUpdateCartQuantity}
                 cartItems={cartItems}
-                onOpenCart={() => navigate('/cart')}
+                onOpenCart={handleOpenCart}
                 searchQuery={searchQuery}
                 onSearchChange={handleSearchChange}
+                products={products}
               />
             }
           />
@@ -1905,7 +2018,7 @@ export default function App() {
               <ProductDetailPage
                 onAddToCart={handleAddToCart}
                 cartItems={cartItems}
-                onOpenCart={() => navigate('/cart')}
+                onOpenCart={handleOpenCart}
                 userProfile={userProfile}
                 onOpenAuth={() => navigate(buildLoginRedirectUrl(location.pathname + location.search))}
                 currentArea={currentArea}
@@ -1919,7 +2032,7 @@ export default function App() {
               <ProductDetailPage
                 onAddToCart={handleAddToCart}
                 cartItems={cartItems}
-                onOpenCart={() => navigate('/cart')}
+                onOpenCart={handleOpenCart}
                 userProfile={userProfile}
                 onOpenAuth={() => navigate(buildLoginRedirectUrl(location.pathname + location.search))}
                 currentArea={currentArea}
@@ -1933,7 +2046,7 @@ export default function App() {
               <ProductDetailPage
                 onAddToCart={handleAddToCart}
                 cartItems={cartItems}
-                onOpenCart={() => navigate('/cart')}
+                onOpenCart={handleOpenCart}
                 userProfile={userProfile}
                 onOpenAuth={() => navigate(buildLoginRedirectUrl(location.pathname + location.search))}
                 currentArea={currentArea}
@@ -1950,14 +2063,11 @@ export default function App() {
                 onAddToCart={handleAddToCart}
                 onUpdateQuantity={handleUpdateCartQuantity}
                 cartItems={cartItems}
-                onOpenCart={() => navigate('/cart')}
+                onOpenCart={handleOpenCart}
                 searchQuery={searchQuery}
                 onSearchChange={handleSearchChange}
                 products={products}
-                onOpenProductQuickView={(prod) => {
-                  setSelectedProductQuickView(prod);
-                  trackProductView(prod);
-                }}
+                onOpenProductQuickView={handleOpenQuickView}
               />
             }
           />
@@ -2425,6 +2535,7 @@ export default function App() {
                 sessionStorage.setItem('smartrun_location_prompt_dismissed', 'true');
               } catch {}
             }}
+            isLoggedIn={isAuthenticated}
             savedAddresses={isAuthenticated ? savedAddresses : []}
             currentArea={currentArea}
             activeAddress={activeSavedAddress}
@@ -2544,7 +2655,7 @@ export default function App() {
       {!isProfileOrSubpage(location.pathname) && activeTab !== 'cart' && activeTab !== 'profile' && (
         <FloatingLiveOrderButton
           order={activeLiveOrder}
-          onClick={() => navigate('/live-order')}
+          onClick={handleOpenLiveOrder}
         />
       )}
 

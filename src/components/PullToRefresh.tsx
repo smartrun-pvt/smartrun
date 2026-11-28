@@ -13,6 +13,11 @@ export interface PullToRefreshProps {
   completeText?: string;
 }
 
+const MemoizedPullContent = React.memo(({ children }: { children: React.ReactNode }) => (
+  <>{children}</>
+));
+MemoizedPullContent.displayName = 'MemoizedPullContent';
+
 export const PullToRefresh = ({
   onRefresh,
   children,
@@ -87,7 +92,7 @@ export const PullToRefresh = ({
             : undefined
         }
       >
-        {children}
+        <MemoizedPullContent>{children}</MemoizedPullContent>
       </div>
     </div>
   );

@@ -42,6 +42,11 @@ import {
   decodeBase64UrlToUtf8,
   resolveWebAuthnRpConfig
 } from "./src/utils/passkeyHelper";
+import { isInternalPhoneEmail } from "./src/utils/phoneSessionSecurity";
+import {
+  generateRandomSupabasePassword,
+  rotateInternalPhoneUserPasswords
+} from "./src/utils/internalPasswordRotation";
 import {
   resolveAuthoritativeOrderItems,
   verifyRazorpayOrderPaymentStatus,
@@ -1685,6 +1690,74 @@ function getServerSupabase(): any {
     }
   }
   return serverSupabaseClient;
+}
+
+/**
+ * Returns whether the server is configured with a real SUPABASE_SERVICE_ROLE_KEY
+ * capable of privileged auth.admin operations (createUser, updateUserById, listUsers).
+ */
+function hasValidSupabaseServiceRoleKey(): boolean {
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  return (
+    serviceRoleKey.length >= 20 &&
+    !serviceRoleKey.includes("YOUR_") &&
+    !serviceRoleKey.includes("placeholder")
+  );
+}
+
+/**
+ * Creates an ephemeral, non-persisting per-request Supabase client for user
+ * signInWithPassword / verifyOtp calls on the server so the shared admin singleton
+ * (`serverSupabaseClient`) is never mutated by a user JWT.
+ */
+function createEphemeralAuthSupabase(): any {
+  const url = (
+    process.env.VITE_SUPABASE_URL ||
+    process.env.SUPABASE_URL ||
+    "https://iffdkhzctkbglmvaayeh.supabase.co"
+  ).trim();
+  const anonKey = (
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    "sb_publishable_C7DzW73hItwOaxr9R4Z2dw_HtjCqHaS"
+  ).trim();
+  const serviceRoleKey = hasValidSupabaseServiceRoleKey()
+    ? (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim()
+    : "";
+  const key = anonKey.length >= 20 && !anonKey.includes("YOUR_") ? anonKey : serviceRoleKey;
+  if (!url || !key || key.length < 20 || url.includes("YOUR_")) {
+    return null;
+  }
+  try {
+    return createClient(url, key, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+    });
+  } catch (e) {
+    console.warn("[Server Ephemeral Supabase Init Notice]:", e);
+    return null;
+  }
+}
+
+/**
+ * Paginates Supabase Auth admin users to locate ONLY an exact `@girirajpower.internal`
+ * canonical email (never matches or modifies real email/Google users).
+ */
+async function findCanonicalInternalAuthUser(sb: any, canonicalEmail: string): Promise<any | null> {
+  const normalizedTarget = String(canonicalEmail || "").trim().toLowerCase();
+  if (!sb?.auth?.admin || !isInternalPhoneEmail(normalizedTarget)) {
+    return null;
+  }
+  for (let page = 1; page <= 20; page++) {
+    const { data: listRes, error: listErr } = await sb.auth.admin.listUsers({ page, perPage: 1000 });
+    if (listErr) break;
+    const users = listRes?.users || [];
+    const match = users.find(
+      (u: any) => String(u?.email || "").trim().toLowerCase() === normalizedTarget
+    );
+    if (match) return match;
+    if (users.length < 1000) break;
+  }
+  return null;
 }
 
 /**
@@ -9430,9 +9503,10 @@ Knowledge Base & Service Details:
   /**
    * Phone Login Session Provisioning & Account Unification Endpoint
    * POST /api/auth/phone-login-session
-   * Provisions or syncs deterministic Supabase Auth credentials for phone users using the service role admin,
-   * setting master_user_id metadata so the phone user automatically signs into their existing account,
-   * keeping orders, profile, and addresses unified while creating a real auto-refreshing Supabase session.
+   * After verifying proof of phone ownership (Firebase ID token or valid server OTP session),
+   * rotates the canonical internal Supabase user's password to a fresh 36-byte random secret
+   * exclusively on the server, signs in on an ephemeral server client, and returns the minted
+   * Supabase session (access_token + refresh_token) for client supabase.auth.setSession().
    */
   app.post("/api/auth/phone-login-session", phoneResolveLimiter, async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -9464,66 +9538,104 @@ Knowledge Base & Service Details:
 
       const formattedE164 = `+91${cleanPhone}`;
       const canonicalEmail = `p${cleanPhone}@girirajpower.internal`;
-      const deterministicPassword = `GirirajPower@${cleanPhone}#2026`;
       const sb = getServerSupabase();
 
       // Resolve existing account across user_profiles and historic orders
       const existing = await resolvePhoneUser(cleanPhone);
       const effectiveUserId = preResolvedUserId || existing?.user_id || `uid_${cleanPhone}`;
       const resolvedName = existing?.full_name || existing?.name || fullName || "Customer";
-      const resolvedEmail = existing?.email && !existing.email.includes("@girirajpower.internal") ? existing.email : "";
+      const resolvedEmail = existing?.email && !isInternalPhoneEmail(existing.email) ? existing.email : "";
       const userRole: "customer" = "customer";
 
-      if (sb?.auth?.admin) {
-        try {
-          // Attempt to create canonical user with confirmed email
-          const { error: createErr } = await sb.auth.admin.createUser({
-            email: canonicalEmail,
-            password: deterministicPassword,
-            email_confirm: true,
-            user_metadata: {
-              phone: formattedE164,
-              contact_number: formattedE164,
-              full_name: resolvedName,
-              master_user_id: effectiveUserId,
-              linked_user_id: effectiveUserId,
-              ...(resolvedEmail ? { real_email: resolvedEmail } : {})
-            }
-          });
+      let mintedSupabaseSession: any = null;
+      let mintedSupabaseUser: any = null;
 
-          // If canonical phone user already exists in Supabase Auth, locate ONLY that exact
-          // canonical internal email across paginated listUsers() pages (never overwrite a real
-          // email/Google user's password).
-          if (createErr) {
-            let existingAuthUser: any = null;
-            for (let page = 1; page <= 10; page++) {
-              const { data: listRes } = await sb.auth.admin.listUsers({ page, perPage: 1000 });
-              const users = listRes?.users || [];
-              existingAuthUser = users.find(
-                (u: any) => String(u?.email || "").trim().toLowerCase() === canonicalEmail
-              );
-              if (existingAuthUser || users.length < 1000) {
-                break;
-              }
-            }
-            if (existingAuthUser) {
-              await sb.auth.admin.updateUserById(existingAuthUser.id, {
-                password: deterministicPassword,
+      if (sb?.auth?.admin && hasValidSupabaseServiceRoleKey()) {
+        // Generate a fresh 36-byte CSPRNG password exclusively on the server (never derived from phone,
+        // never returned to client, never logged) and rotate on EVERY successful verification.
+        const ephemeralPassword = generateRandomSupabasePassword();
+        const canonicalMetadata = {
+          phone: formattedE164,
+          contact_number: formattedE164,
+          full_name: resolvedName,
+          master_user_id: effectiveUserId,
+          linked_user_id: effectiveUserId,
+          ...(resolvedEmail ? { real_email: resolvedEmail } : {})
+        };
+
+        try {
+          let targetAuthUser = await findCanonicalInternalAuthUser(sb, canonicalEmail);
+
+          if (targetAuthUser) {
+            const { data: updateData, error: updateErr } = await sb.auth.admin.updateUserById(
+              targetAuthUser.id,
+              {
+                password: ephemeralPassword,
                 email_confirm: true,
                 user_metadata: {
-                  ...(existingAuthUser.user_metadata || {}),
-                  phone: formattedE164,
-                  contact_number: formattedE164,
-                  full_name: resolvedName,
-                  master_user_id: effectiveUserId,
-                  linked_user_id: effectiveUserId,
-                  ...(resolvedEmail ? { real_email: resolvedEmail } : {})
+                  ...(targetAuthUser.user_metadata || {}),
+                  ...canonicalMetadata
                 }
-              });
+              }
+            );
+            if (updateErr) {
+              throw new Error(updateErr.message || "Failed to rotate phone account credentials.");
+            }
+            targetAuthUser = updateData?.user || targetAuthUser;
+          } else {
+            const { data: createData, error: createErr } = await sb.auth.admin.createUser({
+              email: canonicalEmail,
+              password: ephemeralPassword,
+              email_confirm: true,
+              user_metadata: canonicalMetadata
+            });
+            if (!createErr && createData?.user) {
+              targetAuthUser = createData.user;
+            } else {
+              // Handle concurrent creation race by re-fetching and rotating
+              const racedUser = await findCanonicalInternalAuthUser(sb, canonicalEmail);
+              if (!racedUser) {
+                throw new Error(createErr?.message || "Failed to provision phone account.");
+              }
+              const { data: updateData, error: updateErr } = await sb.auth.admin.updateUserById(
+                racedUser.id,
+                {
+                  password: ephemeralPassword,
+                  email_confirm: true,
+                  user_metadata: {
+                    ...(racedUser.user_metadata || {}),
+                    ...canonicalMetadata
+                  }
+                }
+              );
+              if (updateErr) {
+                throw new Error(updateErr.message || "Failed to rotate phone account credentials.");
+              }
+              targetAuthUser = updateData?.user || racedUser;
             }
           }
-        } catch (adminErr) {
-          console.warn("[Phone Login Session Admin Notice]:", adminErr);
+
+          // Sign in on the server using an isolated ephemeral client and return only the session tokens
+          const authClient = createEphemeralAuthSupabase();
+          if (!authClient) {
+            throw new Error("Unable to initialize server auth client.");
+          }
+          const { data: signInData, error: signInErr } = await authClient.auth.signInWithPassword({
+            email: canonicalEmail,
+            password: ephemeralPassword
+          });
+          if (signInErr || !signInData?.session?.access_token || !signInData?.session?.refresh_token) {
+            throw new Error(signInErr?.message || "Failed to mint Supabase session on server.");
+          }
+
+          mintedSupabaseSession = signInData.session;
+          mintedSupabaseUser = signInData.user || targetAuthUser;
+        } catch (adminErr: any) {
+          console.error("[Phone Login Session Provisioning Error]:", adminErr?.message || adminErr);
+          return res.status(500).json({
+            success: false,
+            error: "Unable to establish authenticated phone session. Please try again."
+          });
         }
 
         // Ensure user_profiles table is populated with effective master user ID
@@ -9567,12 +9679,53 @@ Knowledge Base & Service Details:
         resolvedName,
         resolvedEmail,
         sessionToken,
+        session: mintedSupabaseSession
+          ? {
+              access_token: mintedSupabaseSession.access_token,
+              refresh_token: mintedSupabaseSession.refresh_token,
+              expires_in: mintedSupabaseSession.expires_in,
+              expires_at: mintedSupabaseSession.expires_at,
+              token_type: mintedSupabaseSession.token_type
+            }
+          : null,
+        user: mintedSupabaseUser || null,
         profile: existing || null
       });
     } catch (err: any) {
       return res.status(500).json({
         success: false,
         error: err?.message || "Failed to provision phone login session."
+      });
+    }
+  });
+
+  /**
+   * One-off Admin Security Endpoint: Bulk-Rotate Legacy Internal Phone Passwords
+   * POST /api/admin/auth/rotate-internal-passwords
+   * Guarded by API_SECRET_KEY (x-api-key / x-admin-key via requireAdminOrSecret).
+   * Rotates every `@girirajpower.internal` Supabase Auth user's password to a fresh
+   * 36-byte random CSPRNG value without touching real email or Google accounts.
+   */
+  app.post("/api/admin/auth/rotate-internal-passwords", requireAdminOrSecret, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    try {
+      const sb = getServerSupabase();
+      if (!sb?.auth?.admin || !hasValidSupabaseServiceRoleKey()) {
+        return res.status(503).json({
+          success: false,
+          error: "SUPABASE_SERVICE_ROLE_KEY is required to rotate internal account passwords."
+        });
+      }
+      const dryRun = Boolean(req.body?.dryRun);
+      const report = await rotateInternalPhoneUserPasswords(sb.auth.admin, { dryRun });
+      return res.json({
+        success: report.failedCount === 0,
+        ...report
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to rotate internal phone passwords."
       });
     }
   });
@@ -9779,6 +9932,14 @@ Knowledge Base & Service Details:
         return res.status(500).json({ success: false, error: "Authentication service unavailable." });
       }
 
+      // Never permit direct password login against reserved internal phone-only emails
+      if (isInternalPhoneEmail(cleanIdent)) {
+        return res.status(401).json({
+          success: false,
+          error: "Phone accounts must sign in using OTP verification."
+        });
+      }
+
       let targetEmail = cleanIdent;
       let userPhone = "";
       let userFullName = "";
@@ -9787,12 +9948,16 @@ Knowledge Base & Service Details:
       if (isPhone) {
         const clean10 = cleanIdent.replace(/\D/g, "").slice(-10);
         userPhone = `+91${clean10}`;
-        targetEmail = `p${clean10}@girirajpower.internal`;
 
-        // Check if there is an existing email associated with this phone
+        // Only allow password login by phone if the user has a linked real (non-internal) email account
         const existing = await resolvePhoneUser(clean10);
-        if (existing?.email && !existing.email.includes("@girirajpower.internal")) {
+        if (existing?.email && !isInternalPhoneEmail(existing.email)) {
           targetEmail = existing.email;
+        } else {
+          return res.status(401).json({
+            success: false,
+            error: "Phone accounts must sign in using OTP verification."
+          });
         }
         if (existing?.full_name) {
           userFullName = existing.full_name;
@@ -9801,29 +9966,11 @@ Knowledge Base & Service Details:
         targetEmail = cleanIdent.toLowerCase();
       }
 
-      let { data, error } = await sb.auth.signInWithPassword({
+      const authClient = createEphemeralAuthSupabase() || sb;
+      const { data, error } = await authClient.auth.signInWithPassword({
         email: targetEmail,
         password: cleanPw
       });
-
-      // If phone candidate failed with resolved email, try fallback candidate emails
-      if (error && isPhone) {
-        const clean10 = cleanIdent.replace(/\D/g, "").slice(-10);
-        const candidates = [`p${clean10}@girirajpower.internal`, `phone_${clean10}@girirajpower.internal`];
-        for (const candidate of candidates) {
-          if (candidate === targetEmail) continue;
-          const retry = await sb.auth.signInWithPassword({
-            email: candidate,
-            password: cleanPw
-          });
-          if (!retry.error && retry.data?.user) {
-            data = retry.data;
-            error = null;
-            targetEmail = candidate;
-            break;
-          }
-        }
-      }
 
       if (error || !data?.user) {
         // Track failed attempt
@@ -9915,6 +10062,12 @@ Knowledge Base & Service Details:
       if (!cleanEmail || !cleanEmail.includes("@")) {
         return res.status(400).json({ success: false, error: "Valid email address is required." });
       }
+      if (isInternalPhoneEmail(cleanEmail)) {
+        return res.status(400).json({
+          success: false,
+          error: "Reserved internal email domain is not allowed."
+        });
+      }
 
       // Block disposable / burner email domains
       const emailDomain = cleanEmail.split("@")[1];
@@ -9931,7 +10084,8 @@ Knowledge Base & Service Details:
 
       const formattedPhone = cleanPhone ? `+91${cleanPhone}` : "";
       const sb = getServerSupabase();
-      if (!sb) {
+      const authClient = createEphemeralAuthSupabase() || sb;
+      if (!sb || !authClient) {
         return res.status(500).json({ success: false, error: "Authentication service unavailable." });
       }
 
@@ -9940,7 +10094,7 @@ Knowledge Base & Service Details:
       let authSession: any = null;
 
       // 1. Create or register user via Supabase Auth
-      if (sb.auth?.admin) {
+      if (sb.auth?.admin && hasValidSupabaseServiceRoleKey()) {
         const { data: createData, error: createErr } = await sb.auth.admin.createUser({
           email: cleanEmail,
           password: cleanPw,
@@ -9958,7 +10112,7 @@ Knowledge Base & Service Details:
           userId = createData.user.id;
         } else if (createErr) {
           // If already exists, attempt to sign in
-          const { data: loginData, error: loginErr } = await sb.auth.signInWithPassword({
+          const { data: loginData, error: loginErr } = await authClient.auth.signInWithPassword({
             email: cleanEmail,
             password: cleanPw
           });
@@ -9974,7 +10128,7 @@ Knowledge Base & Service Details:
           }
         }
       } else {
-        const { data: signUpData, error: signUpErr } = await sb.auth.signUp({
+        const { data: signUpData, error: signUpErr } = await authClient.auth.signUp({
           email: cleanEmail,
           password: cleanPw,
           options: {
@@ -9994,7 +10148,7 @@ Knowledge Base & Service Details:
 
       // If we don't have session yet, sign in on server to generate tokens
       if (!authSession && userId) {
-        const { data: loginData } = await sb.auth.signInWithPassword({
+        const { data: loginData } = await authClient.auth.signInWithPassword({
           email: cleanEmail,
           password: cleanPw
         });
@@ -10084,12 +10238,32 @@ Knowledge Base & Service Details:
 
   const PASSKEYS_FILE = path.resolve(process.cwd(), "passkey_credentials.json");
   const PASSKEY_CHALLENGE_SECRET =
-    process.env.PASSKEY_SECRET ||
-    process.env.SESSION_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.JWT_SECRET ||
-    "smartrun_passkey_hmac_fallback_2026";
+    String(process.env.PASSKEY_SECRET || "").trim() || SERVER_AUTH_SECRET;
   const consumedPasskeyNonces = new Map<string, number>();
+
+  async function resolveAuthenticatedPasskeyActor(req: express.Request): Promise<{
+    authenticated: boolean;
+    allowedUserIds: string[];
+    primaryUserId: string;
+  }> {
+    const allowedSet = new Set<string>();
+    const sbUser = await getAuthenticatedUser(req);
+    if (sbUser?.id) {
+      for (const uid of getAllowedUserIds(sbUser)) {
+        if (uid) allowedSet.add(uid);
+      }
+    }
+    const srv = extractServerSession(req);
+    if (srv.valid && srv.session?.uid) {
+      allowedSet.add(String(srv.session.uid));
+    }
+    const allowedUserIds = Array.from(allowedSet);
+    return {
+      authenticated: allowedUserIds.length > 0,
+      allowedUserIds,
+      primaryUserId: allowedUserIds[0] || ""
+    };
+  }
 
   function signPasskeyChallenge(payload: Omit<PasskeyChallengePayload, "nonce" | "exp">): string {
     const fullPayload: PasskeyChallengePayload = {
@@ -10436,33 +10610,57 @@ Knowledge Base & Service Details:
         updatedCred.userEmail ||
         (cleanPhone10 ? `p${cleanPhone10}@girirajpower.internal` : `user_${updatedCred.userId.slice(0, 8)}@girirajpower.internal`);
 
-      if (sb?.auth?.admin) {
+      if (sb?.auth?.admin && hasValidSupabaseServiceRoleKey()) {
         try {
           const { data: userRecord } = await sb.auth.admin.getUserById(updatedCred.userId).catch(() => ({ data: null }));
           if (userRecord?.user) {
             authUser = userRecord.user;
           }
-          if (cleanPhone10) {
-            const deterministicPassword = `GirirajPower@${cleanPhone10}#2026`;
-            const signInRes = await sb.auth.signInWithPassword({
-              email: canonicalEmail,
-              password: deterministicPassword
+
+          // For internal @girirajpower.internal phone accounts, rotate to a fresh random 36-byte
+          // password on the server and mint a session via an isolated ephemeral Supabase client.
+          const internalTargetUser =
+            authUser && isInternalPhoneEmail(authUser.email)
+              ? authUser
+              : cleanPhone10 && isInternalPhoneEmail(canonicalEmail)
+                ? await findCanonicalInternalAuthUser(sb, `p${cleanPhone10}@girirajpower.internal`)
+                : null;
+
+          if (internalTargetUser?.id && isInternalPhoneEmail(internalTargetUser.email)) {
+            const ephemeralPassword = generateRandomSupabasePassword();
+            const { error: rotateErr } = await sb.auth.admin.updateUserById(internalTargetUser.id, {
+              password: ephemeralPassword,
+              email_confirm: true
             });
-            if (signInRes.data?.session) {
-              userSession = signInRes.data.session;
-              authUser = signInRes.data.user;
+            if (!rotateErr) {
+              const authClient = createEphemeralAuthSupabase();
+              if (authClient) {
+                const signInRes = await authClient.auth.signInWithPassword({
+                  email: internalTargetUser.email,
+                  password: ephemeralPassword
+                });
+                if (signInRes.data?.session) {
+                  userSession = signInRes.data.session;
+                  authUser = signInRes.data.user || internalTargetUser;
+                }
+              }
             }
           }
+
           // Fallback for Google / Email-password users: generate a real one-time magiclink session
-          if (!userSession && authUser?.email) {
+          const magiclinkTargetEmail =
+            (authUser?.email && !isInternalPhoneEmail(authUser.email) ? authUser.email : "") ||
+            (updatedCred.userEmail && !isInternalPhoneEmail(updatedCred.userEmail) ? updatedCred.userEmail : "");
+          if (!userSession && magiclinkTargetEmail) {
             try {
               const { data: linkData } = await sb.auth.admin.generateLink({
                 type: "magiclink",
-                email: authUser.email
+                email: magiclinkTargetEmail
               });
               const tokenHash = linkData?.properties?.hashed_token;
-              if (tokenHash) {
-                const { data: otpData } = await sb.auth.verifyOtp({
+              const authClient = createEphemeralAuthSupabase();
+              if (tokenHash && authClient) {
+                const { data: otpData } = await authClient.auth.verifyOtp({
                   token_hash: tokenHash,
                   type: "magiclink"
                 });
@@ -10478,6 +10676,8 @@ Knowledge Base & Service Details:
         } catch (adminErr) {
           console.warn("[Passkey Supabase Provisioning Notice]:", adminErr);
         }
+      } else {
+        console.warn("[Passkey] SUPABASE_SERVICE_ROLE_KEY is missing or invalid; Supabase session could not be minted.");
       }
 
       let profileData: any = null;
@@ -10541,13 +10741,21 @@ Knowledge Base & Service Details:
     }
   });
 
-  // 3. Passkey Registration Options
+  // 3. Passkey Registration Options (requires authenticated session owning target userId)
   app.post("/api/auth/passkey/register-options", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
-      const { userId, email, phone, fullName } = req.body || {};
+      const actor = await resolveAuthenticatedPasskeyActor(req);
+      if (!actor.authenticated) {
+        return res.status(401).json({ success: false, error: "Please sign in again before adding a passkey." });
+      }
+      const { userId: rawUserId, email, phone, fullName } = req.body || {};
+      const userId = String(rawUserId || actor.primaryUserId || "").trim();
       if (!userId) {
         return res.status(400).json({ success: false, error: "User ID is required to register a passkey." });
+      }
+      if (!actor.allowedUserIds.includes(userId)) {
+        return res.status(403).json({ success: false, error: "You can only register a passkey for your own account." });
       }
 
       const { rpID } = getWebAuthnRpConfig(req);
@@ -10601,13 +10809,21 @@ Knowledge Base & Service Details:
     }
   });
 
-  // 4. Passkey Registration Verification
+  // 4. Passkey Registration Verification (requires authenticated session owning target userId)
   app.post("/api/auth/passkey/register-verify", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
-      const { userId, response, challengeToken, deviceName, email, phone, fullName } = req.body || {};
+      const actor = await resolveAuthenticatedPasskeyActor(req);
+      if (!actor.authenticated) {
+        return res.status(401).json({ success: false, error: "Please sign in again before saving a passkey." });
+      }
+      const { userId: rawUserId, response, challengeToken, deviceName, email, phone, fullName } = req.body || {};
+      const userId = String(rawUserId || actor.primaryUserId || "").trim();
       if (!userId || !response) {
         return res.status(400).json({ success: false, error: "Missing required registration parameters." });
+      }
+      if (!actor.allowedUserIds.includes(userId)) {
+        return res.status(403).json({ success: false, error: "You can only save a passkey for your own account." });
       }
 
       const challengePayload = verifyPasskeyChallenge(challengeToken, "register", String(userId));
@@ -10669,11 +10885,18 @@ Knowledge Base & Service Details:
     }
   });
 
-  // 5. List Passkeys for User (merges local disk cache + Firestore + Supabase metadata)
+  // 5. List Passkeys for User (merges local disk cache + Firestore + Supabase metadata; requires owner auth)
   app.get("/api/auth/passkey/list", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-    const userId = String(req.query.userId || "").trim();
+    const actor = await resolveAuthenticatedPasskeyActor(req);
+    if (!actor.authenticated) {
+      return res.status(401).json({ success: false, error: "Authentication required." });
+    }
+    const userId = String(req.query.userId || actor.primaryUserId || "").trim();
     if (!userId) return res.status(400).json({ success: false, error: "User ID required." });
+    if (!actor.allowedUserIds.includes(userId)) {
+      return res.status(403).json({ success: false, error: "Forbidden." });
+    }
 
     const localCreds = loadPasskeyCredentials().filter((c) => c.userId === userId);
     const cloudCreds = await loadUserPasskeysFromCloud(userId);
@@ -10691,25 +10914,31 @@ Knowledge Base & Service Details:
     return res.json({ success: true, credentials: userCreds });
   });
 
-  // 6. Delete Passkey (removes from local disk cache + Firestore + Supabase metadata)
+  // 6. Delete Passkey (removes from local disk cache + Firestore + Supabase metadata; requires owner auth)
   app.delete("/api/auth/passkey/:id", async (req, res) => {
+    const actor = await resolveAuthenticatedPasskeyActor(req);
+    if (!actor.authenticated) {
+      return res.status(401).json({ success: false, error: "Authentication required." });
+    }
     const { id } = req.params;
-    const queryUserId = String(req.query.userId || "").trim();
+    const queryUserId = String(req.query.userId || actor.primaryUserId || "").trim();
     const allCreds = loadPasskeyCredentials();
     const matched = allCreds.find((c) => c.id === id);
-    const ownerUserId = queryUserId || matched?.userId || "";
+    const ownerUserId = matched?.userId || queryUserId;
+
+    if (!ownerUserId || !actor.allowedUserIds.includes(ownerUserId)) {
+      return res.status(403).json({ success: false, error: "You can only delete your own passkeys." });
+    }
 
     const next = allCreds.filter((c) => c.id !== id);
     savePasskeyCredentials(next);
 
-    if (ownerUserId) {
-      const cloudCreds = await loadUserPasskeysFromCloud(ownerUserId);
-      const nextUserCreds = [
-        ...cloudCreds,
-        ...next.filter((c) => c.userId === ownerUserId)
-      ].filter((c, idx, arr) => c.id !== id && arr.findIndex((x) => x.id === c.id) === idx);
-      await persistUserPasskeysToCloud(ownerUserId, nextUserCreds);
-    }
+    const cloudCreds = await loadUserPasskeysFromCloud(ownerUserId);
+    const nextUserCreds = [
+      ...cloudCreds,
+      ...next.filter((c) => c.userId === ownerUserId)
+    ].filter((c, idx, arr) => c.id !== id && arr.findIndex((x) => x.id === c.id) === idx);
+    await persistUserPasskeysToCloud(ownerUserId, nextUserCreds);
 
     return res.json({ success: true, message: "Passkey removed." });
   });

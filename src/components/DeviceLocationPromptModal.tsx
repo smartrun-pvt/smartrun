@@ -20,11 +20,17 @@ import {
   resolveAreaFromCoordinates,
   reverseGeocodeWithFallback
 } from '../utils/geolocationHelper';
+import {
+  MAX_PROMPT_SAVED_ADDRESSES,
+  selectPromptSavedAddresses,
+  formatPromptSavedAddressLine
+} from '../utils/locationPromptAddresses';
 import { showToast } from '../utils/toast';
 
 interface DeviceLocationPromptModalProps {
   isOpen: boolean;
   onClose: () => void;
+  isLoggedIn?: boolean;
   savedAddresses: SavedAddress[];
   currentArea: KolkataArea;
   activeAddress?: SavedAddress | null;
@@ -35,6 +41,7 @@ interface DeviceLocationPromptModalProps {
 export const DeviceLocationPromptModal = ({
   isOpen,
   onClose,
+  isLoggedIn = true,
   savedAddresses,
   activeAddress,
   onSelectArea,
@@ -130,9 +137,22 @@ export const DeviceLocationPromptModal = ({
       console.error(e);
     }
 
+    const label = addr.houseName || addr.houseFlat || addr.area?.name || 'Saved address';
+    showToast(`Delivery address set to ${label}`, 'success');
     onSelectArea(addr.area, addr);
     onClose();
   };
+
+  const {
+    visibleAddresses: promptSavedAddresses,
+    totalCount: totalSavedCount,
+    hiddenCount: hiddenSavedCount
+  } = selectPromptSavedAddresses({
+    isLoggedIn,
+    savedAddresses,
+    activeAddress,
+    maxCount: MAX_PROMPT_SAVED_ADDRESSES
+  });
 
   const getTagIcon = (tag: SavedAddress['tag']) => {
     switch (tag) {
@@ -295,39 +315,39 @@ export const DeviceLocationPromptModal = ({
             </div>
           )}
 
-          {/* Card 3: Saved Addresses (Shown when logged in and saved addresses exist) */}
-          {savedAddresses && savedAddresses.length > 0 && (
-            <div className="space-y-2 pt-1">
+          {/* Card 3: Saved Addresses (Shown only when logged in and saved addresses exist — max 3 shown) */}
+          {promptSavedAddresses.length > 0 && (
+            <div id="device-location-saved-addresses" className="space-y-2 pt-1">
               <div className="flex items-center justify-between px-1">
                 <h4 className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                   Saved Addresses
                 </h4>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenManualSearch();
-                  }}
-                  className="text-xs font-bold text-[#f43f5e] hover:text-[#e11d48] transition-colors cursor-pointer"
-                >
-                  Manage ({savedAddresses.length})
-                </button>
+                {hiddenSavedCount > 0 && (
+                  <button
+                    type="button"
+                    id="device-location-view-all-addresses-btn"
+                    onClick={() => {
+                      onClose();
+                      onOpenManualSearch();
+                    }}
+                    className="text-xs font-bold text-[#f43f5e] hover:text-[#e11d48] transition-colors cursor-pointer"
+                  >
+                    View all ({totalSavedCount})
+                  </button>
+                )}
               </div>
 
-              <div className="bg-white rounded-2xl p-1.5 shadow-[0_1px_4px_rgba(15,23,42,0.04)] divide-y divide-slate-100 max-h-[210px] overflow-y-auto no-scrollbar border border-slate-200/80">
-                {savedAddresses.map((addr) => {
+              <div className="bg-white rounded-2xl p-1.5 shadow-[0_1px_4px_rgba(15,23,42,0.04)] divide-y divide-slate-100 border border-slate-200/80">
+                {promptSavedAddresses.map((addr) => {
                   const isSelected = activeAddress?.id === addr.id;
-                  const shortAddress =
-                    [addr.houseName, addr.buildingRoad, addr.area?.name]
-                      .map((part) => (part || '').trim())
-                      .filter(Boolean)
-                      .join(', ') || 'Kolkata';
+                  const shortAddress = formatPromptSavedAddressLine(addr);
                   return (
                     <button
                       type="button"
                       key={addr.id}
+                      data-saved-address-id={addr.id}
                       onClick={() => handleSelectAddress(addr)}
-                      className={`w-full p-2.5 sm:p-3 rounded-xl transition-all cursor-pointer flex items-center justify-between gap-3 text-left group ${
+                      className={`w-full p-2.5 sm:p-3 rounded-xl transition-[background-color,transform] active:scale-[0.99] cursor-pointer flex items-center justify-between gap-3 text-left group ${
                         isSelected
                           ? 'bg-rose-50/70 font-medium'
                           : 'hover:bg-slate-50'

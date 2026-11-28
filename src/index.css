@@ -31,9 +31,14 @@
     -webkit-tap-highlight-color: transparent;
     touch-action: manipulation;
     -webkit-overflow-scrolling: touch;
-    text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -219,8 +224,9 @@ body::-webkit-scrollbar {
   will-change: transform;
 }
 
-.animate-marquee-slow:hover {
-  animation-play-state: paused;
+.animate-marquee-slow:hover,
+.marquee-paused {
+  animation-play-state: paused !important;
 }
 
 .animate-marquee-text {
@@ -458,8 +464,7 @@ button[aria-label^="Previous product image"] {
 }
 
 .animate-page-enter {
-  animation: page-enter 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: opacity;
+  animation: page-enter 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Native Mobile Tap Micro-feedback */
