@@ -13,3 +13,11 @@ coverage/
 smartrun-release-key.jks
 google-services.json
 android/app/google-services.json
+
+# Runtime data files (keep fee-settings.json tracked; never commit customer data)
+data/*.json
+!data/fee-settings.json
+
+# AI Studio temporary assets & downloaded Cloud logs
+public/assets/aistudio/
+**/downloaded-logs-*.json

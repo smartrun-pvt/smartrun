@@ -17,8 +17,10 @@ RUN if [ -f package-lock.json ]; then \
 # Copy source files
 COPY . .
 
-# Ensure runtime asset/data directories exist before multi-stage COPY
-RUN mkdir -p /app/public /app/data
+# Ensure runtime asset/data directories exist and never bundle untracked runtime customer data
+# (server.ts creates missing runtime JSON files automatically at startup; only fee-settings.json is kept)
+RUN mkdir -p /app/public /app/data && \
+    rm -f /app/data/welcomed_users.json /app/data/order_reviews.json /app/data/rider_assignments.json /app/data/delivered_emails_sent.json
 
 # Build Vite client and bundle server.ts -> dist/server.cjs
 RUN npm run build

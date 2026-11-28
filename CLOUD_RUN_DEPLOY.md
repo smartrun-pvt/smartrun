@@ -8,6 +8,7 @@
 - **Dockerfile Install Strategy**: Copies `package.json package-lock.json* ./` and runs `npm ci --ignore-scripts` when `package-lock.json` is present or `npm install --no-audit --no-fund --ignore-scripts` when absent (and `--omit=dev` in the production `runner` stage).
 - **Zero `postinstall` Overhead**: Android Capacitor patching (`scripts/patch-capacitor-android.mjs`) runs exclusively via `npm run patch:android`, `cap:sync`, `cap:build`, and Android Gradle `preBuild`—never during container or AI Studio `npm`/`bun` installs.
 - **Production Bundle Hygiene**: `server.ts` lazy-loads `vite` via `await import("vite")` strictly inside `if (!isProduction)` so `node dist/server.cjs` boots cleanly in the `--omit=dev` Cloud Run image without `devDependencies`.
+- **Runtime Data Hygiene**: `.gitignore` and `.dockerignore` exclude `data/*.json` (except `!data/fee-settings.json`), `public/assets/aistudio/`, and `**/downloaded-logs-*.json`. `Dockerfile` never requires runtime data files, and `server.ts` initializes missing runtime JSON stores (`[]`/`{}`) at startup via `ensureRuntimeDataFiles`.
 - **Build Command**: `npm run build`
   - Runs `vite build` to compile the React SPA into `/dist`.
   - Runs `esbuild server.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist/server.cjs`.

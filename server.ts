@@ -50,6 +50,7 @@ import {
   generateRandomSupabasePassword,
   rotateInternalPhoneUserPasswords
 } from "./src/utils/internalPasswordRotation";
+import { ensureRuntimeDataFiles } from "./src/utils/runtimeDataStore";
 import {
   resolveAuthoritativeOrderItems,
   verifyRazorpayOrderPaymentStatus,
@@ -1470,6 +1471,12 @@ function ensureDataDir(): void {
   } catch (err) {
     console.warn("[Server Data Dir Notice]:", err);
   }
+}
+
+// Create untracked runtime data JSON files at startup if missing (empty [] / {})
+const initialRuntimeDataStatus = ensureRuntimeDataFiles(DATA_DIR);
+if (initialRuntimeDataStatus.errors.length > 0) {
+  console.warn("[Server Runtime Data Init Notice]:", initialRuntimeDataStatus.errors);
 }
 
 function loadSavedAddressesFile(): any[] {

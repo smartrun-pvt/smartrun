@@ -10,3 +10,7 @@ twa-archive
 .aistudio
 *.log
 **/google-services.json
+data/*.json
+!data/fee-settings.json
+public/assets/aistudio
+**/downloaded-logs-*.json
