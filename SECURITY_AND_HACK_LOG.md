@@ -136,3 +136,21 @@
   1. Both `Dockerfile` stages install dependencies with `--ignore-scripts` and gracefully support builds with or without `package-lock.json` (`COPY package.json package-lock.json* ./`).
   2. Removed the `postinstall` hook from `package.json` entirely (keeping Android patching scoped to `patch:android`, `cap:sync`, `cap:build`, and Android Gradle `preBuild`) so container and `bun`/`npm` installs run with zero lifecycle script execution or `stderr` output.
   3. Lazy-loaded `vite` via `await import("vite")` strictly inside `if (!isProduction)` in `server.ts` so the production Cloud Run container runs cleanly with `--omit=dev`.
+
+## Threat 21: Audit Log Tampering, Secret/PII Leakage in Logs, Cursor Filter Injection & Alert Flooding
+- **Attack Vector**: 1) Compromised anon/authenticated client attempts to read, modify, or erase `audit_logs` rows to cover tracks; 2) Audit payloads accidentally persist raw OTPs, passwords, JWTs, `firebaseIdToken`, Razorpay signatures, UPI/card fields, or full customer phone numbers/emails; 3) Crafted `cursor` parameter on `GET /api/admin/audit-logs` attempts PostgREST `.or()` filter injection; 4) Failed DB inserts or circular objects inside audit calls throw exceptions that crash checkout or auth flows; 5) Brute-force spikes flood admin inbox with alert emails.
+- **Defense**:
+  1. `supabase/migrations/20261128_audit_logs.sql` enables RLS with **zero policies**, revokes all privileges from `anon` and `authenticated`, and enforces `BEFORE UPDATE OR DELETE` + `BEFORE TRUNCATE` immutability triggers that always raise an exception.
+  2. `src/utils/auditLogHelper.ts` strips secret keys (`otp`, `password`, `token`, `access_token`, `refresh_token`, `secret`, `signature`, `authorization`, `card`, `cvv`, `upi`, `firebaseIdToken`, etc.), masks phones to the last 2 digits, masks emails to the first 2 characters, and redacts Bearer/JWT patterns inside free-text strings.
+  3. `createAuditLogger` runs fire-and-forget inside nested `try/catch` + `.catch(() => {})` guards so DB failures, circular references, or throwing getters can never throw or block any request.
+  4. `decodeAuditCursor` strictly validates `id` against a UUID regex and normalizes `created_at` via `toISOString()` before building the `.or()` keyset filter; `AdminAuditLogsPage` keeps the Admin API Key strictly in React state (never `localStorage`/`sessionStorage`) and renders JSON via JSX text nodes.
+  5. `AuditAlertTracker` enforces sliding windows (5+ failed logins/IP/10min, 3+ refunds/1hr, any webhook signature failure) with a strict 30-minute cooldown per alert type and HTML-escaped Resend alert emails.
+
+## Threat 22: Public Exposure of Runtime Tables, Ephemeral Container Data Loss & Stale Legacy File Overwrite
+- **Attack Vector**: 1) Storing `welcomed_users`, `order_reviews`, `rider_assignments`, and `delivered_emails_sent` on local container disk loses reviews, rider records, and email deduplication flags on every Cloud Run deploy or scale-out, allowing duplicate welcome/delivery emails; 2) Leaving Supabase RLS disabled or adding permissive `anon`/`authenticated` policies exposes customer emails, rider phone numbers, and reviews to direct PostgREST scraping; 3) Re-importing an old `data/*.json` file on restart without `ignoreDuplicates` could clobber newer records written directly to Supabase; 4) Out-of-range rider ratings (`> 9.99`) overflow `NUMERIC(3, 2)`.
+- **Defense**:
+  1. `supabase/migrations/20261128_runtime_data_tables.sql` creates all 4 tables with `ENABLE ROW LEVEL SECURITY`, **zero public policies**, and explicit `REVOKE ALL ... FROM anon, authenticated`.
+  2. `src/utils/supabaseRuntimeStore.ts` strictly gates all Supabase queries behind `hasServiceRoleKey()` (falling back safely to in-memory maps in local dev without service-role credentials) and clamps rider ratings to `[0, 5]`.
+  3. `importLegacyRuntimeFilesOnce()` is single-flight idempotent, uses chunked upserts with `ignoreDuplicates: true` so stale disk files never overwrite newer Supabase rows, and catches DB rejections into `report.errors` so startup never crashes.
+
+

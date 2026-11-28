@@ -50,7 +50,7 @@ import {
   generateRandomSupabasePassword,
   rotateInternalPhoneUserPasswords
 } from "./src/utils/internalPasswordRotation";
-import { ensureRuntimeDataFiles } from "./src/utils/runtimeDataStore";
+import { createSupabaseRuntimeStore } from "./src/utils/supabaseRuntimeStore";
 import {
   resolveAuthoritativeOrderItems,
   verifyRazorpayOrderPaymentStatus,
@@ -86,6 +86,12 @@ import {
   classifyExpressError,
   sanitizePrototypePollution
 } from "./src/utils/httpErrorHelper";
+import {
+  createAuditLogger,
+  encodeAuditCursor,
+  parseAuditLogQuery,
+  type AuditAlertEvent
+} from "./src/utils/auditLogHelper";
 
 dotenv.config();
 
@@ -1473,12 +1479,6 @@ function ensureDataDir(): void {
   }
 }
 
-// Create untracked runtime data JSON files at startup if missing (empty [] / {})
-const initialRuntimeDataStatus = ensureRuntimeDataFiles(DATA_DIR);
-if (initialRuntimeDataStatus.errors.length > 0) {
-  console.warn("[Server Runtime Data Init Notice]:", initialRuntimeDataStatus.errors);
-}
-
 function loadSavedAddressesFile(): any[] {
   try {
     ensureDataDir();
@@ -1528,151 +1528,53 @@ function writeTechnicianReviewsFile(reviews: any[]): void {
   }
 }
 
-// Persistent Server Store for Rider Assignments
-const RIDER_ASSIGNMENTS_FILE = path.join(DATA_DIR, "rider_assignments.json");
-
-function loadRiderAssignmentsFile(): Record<string, any> {
-  try {
-    ensureDataDir();
-    if (fs.existsSync(RIDER_ASSIGNMENTS_FILE)) {
-      const raw = fs.readFileSync(RIDER_ASSIGNMENTS_FILE, "utf-8");
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") return parsed;
-    }
-  } catch (err) {
-    console.warn("[Server Read Rider Assignments Notice]:", err);
-  }
-  return {};
-}
-
-function writeRiderAssignmentsFile(assignments: Record<string, any>): void {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(RIDER_ASSIGNMENTS_FILE, JSON.stringify(assignments, null, 2), "utf-8");
-  } catch (err) {
-    console.warn("[Server Write Rider Assignments Notice]:", err);
-  }
-}
-
-// Persistent Server Store for Order & Rider Reviews
-const ORDER_REVIEWS_FILE = path.join(DATA_DIR, "order_reviews.json");
-
-function loadOrderReviewsFile(): Record<string, any> {
-  try {
-    ensureDataDir();
-    if (fs.existsSync(ORDER_REVIEWS_FILE)) {
-      const raw = fs.readFileSync(ORDER_REVIEWS_FILE, "utf-8");
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") return parsed;
-    }
-  } catch (err) {
-    console.warn("[Server Read Order Reviews Notice]:", err);
-  }
-  return {};
-}
-
-function writeOrderReviewsFile(reviews: Record<string, any>): void {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(ORDER_REVIEWS_FILE, JSON.stringify(reviews, null, 2), "utf-8");
-  } catch (err) {
-    console.warn("[Server Write Order Reviews Notice]:", err);
-  }
-}
-
 // ============================================================================
-// PERSISTENT SERVER STORE FOR WELCOMED USERS (Survives Server Restarts)
-// Guarantees welcome emails are strictly sent ONCE per first-time registered account
+// PERSISTENT SUPABASE RUNTIME STORES (Service-Role Only, RLS Locked)
+// Stores welcomed_users, order_reviews, rider_assignments, and
+// delivered_emails_sent in Supabase with a one-time legacy JSON importer.
 // ============================================================================
-const WELCOMED_USERS_FILE = path.join(DATA_DIR, "welcomed_users.json");
+const supabaseRuntimeStore = createSupabaseRuntimeStore({
+  getSupabase: () => getServerSupabase(),
+  hasServiceRoleKey: () => hasValidSupabaseServiceRoleKey(),
+  getShortOrderCode,
+  dataDir: DATA_DIR
+});
 
-function loadWelcomedUsersFile(): Set<string> {
-  try {
-    ensureDataDir();
-    if (fs.existsSync(WELCOMED_USERS_FILE)) {
-      const raw = fs.readFileSync(WELCOMED_USERS_FILE, "utf-8");
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return new Set(parsed.map((e: string) => String(e).trim().toLowerCase()));
+function recordWelcomedUser(email: string): Promise<void> {
+  return supabaseRuntimeStore.recordWelcomedUser(email);
+}
+
+function isUserWelcomed(email: string): Promise<boolean> {
+  return supabaseRuntimeStore.isUserWelcomed(email);
+}
+
+function recordDeliveredEmailSent(orderId: string, email?: string): Promise<void> {
+  return supabaseRuntimeStore.recordDeliveredEmailSent(orderId, email);
+}
+
+function isDeliveredEmailSent(orderId: string): Promise<boolean> {
+  return supabaseRuntimeStore.isDeliveredEmailSent(orderId);
+}
+
+// Trigger one-time legacy JSON import at startup (reads old files only if present and upserts into Supabase)
+setImmediate(() => {
+  supabaseRuntimeStore
+    .importLegacyRuntimeFilesOnce()
+    .then((report) => {
+      const totalImported =
+        report.imported.welcomed_users +
+        report.imported.order_reviews +
+        report.imported.rider_assignments +
+        report.imported.delivered_emails_sent;
+      if (totalImported > 0) {
+        console.log("[RuntimeDataImport] One-time legacy import completed:", report.imported);
       }
-    }
-  } catch (err) {
-    console.warn("[Server Read Welcomed Users Notice]:", err);
-  }
-  return new Set<string>();
-}
-
-const welcomedUsersStore: Set<string> = loadWelcomedUsersFile();
-
-function recordWelcomedUser(email: string): void {
-  if (!email || !email.includes("@")) return;
-  const clean = email.trim().toLowerCase();
-  if (clean.includes("@girirajpower.internal")) return;
-  welcomedUsersStore.add(clean);
-  try {
-    ensureDataDir();
-    fs.writeFileSync(WELCOMED_USERS_FILE, JSON.stringify(Array.from(welcomedUsersStore), null, 2), "utf-8");
-  } catch (err) {
-    console.warn("[Server Write Welcomed Users Notice]:", err);
-  }
-}
-
-function isUserWelcomed(email: string): boolean {
-  if (!email || !email.includes("@")) return true;
-  const clean = email.trim().toLowerCase();
-  if (clean.includes("@girirajpower.internal")) return true;
-  return welcomedUsersStore.has(clean);
-}
-
-// ============================================================================
-// PERSISTENT SERVER STORE FOR DELIVERED ORDER EMAILS (Survives Server Restarts)
-// Guarantees delivery confirmation & Tax Invoice PDF emails are sent strictly once per delivery
-// ============================================================================
-const DELIVERED_EMAILS_FILE = path.join(DATA_DIR, "delivered_emails_sent.json");
-
-function loadDeliveredEmailsFile(): Set<string> {
-  try {
-    ensureDataDir();
-    if (fs.existsSync(DELIVERED_EMAILS_FILE)) {
-      const raw = fs.readFileSync(DELIVERED_EMAILS_FILE, "utf-8");
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return new Set(parsed.map((id: string) => String(id).trim()));
+      if (report.errors.length > 0) {
+        console.warn("[RuntimeDataImport] Legacy import notices:", report.errors);
       }
-    }
-  } catch (err) {
-    console.warn("[Server Read Delivered Emails Notice]:", err);
-  }
-  return new Set<string>();
-}
-
-const deliveredEmailsStore: Set<string> = loadDeliveredEmailsFile();
-
-function recordDeliveredEmailSent(orderId: string, email?: string): void {
-  if (!orderId) return;
-  const rawId = String(orderId).trim();
-  deliveredEmailsStore.add(rawId);
-  const short = getShortOrderCode(rawId);
-  if (short) deliveredEmailsStore.add(short);
-  if (short) deliveredEmailsStore.add(`#${short}`);
-  try {
-    ensureDataDir();
-    fs.writeFileSync(DELIVERED_EMAILS_FILE, JSON.stringify(Array.from(deliveredEmailsStore), null, 2), "utf-8");
-  } catch (err) {
-    console.warn("[Server Write Delivered Emails Notice]:", err);
-  }
-}
-
-function isDeliveredEmailSent(orderId: string): boolean {
-  if (!orderId) return false;
-  const rawId = String(orderId).trim();
-  const short = getShortOrderCode(rawId);
-  return (
-    deliveredEmailsStore.has(rawId) ||
-    deliveredEmailsStore.has(short) ||
-    deliveredEmailsStore.has(`#${short}`)
-  );
-}
+    })
+    .catch(() => {});
+});
 
 // ============================================================================
 // 1. SUPABASE SERVER CLIENT (LAZY INITIALIZATION)
@@ -1817,7 +1719,7 @@ async function backfillAllUsersToFirebaseFirestore(): Promise<{ success: boolean
         const uid = prof.user_id || prof.id;
         if (!uid) continue;
         if (prof.email && !prof.email.includes("@girirajpower.internal")) {
-          recordWelcomedUser(prof.email);
+          void recordWelcomedUser(prof.email).catch(() => {});
         }
         const cleanPhone = (prof.phone || "").replace(/\D/g, "").slice(-10);
         await syncUserToBackendFirestore(uid, {
@@ -1851,7 +1753,7 @@ async function backfillAllUsersToFirebaseFirestore(): Promise<{ success: boolean
         const nameToSave = order.customer_name || order.recipient_name || "";
 
         if (emailToSave) {
-          recordWelcomedUser(emailToSave);
+          void recordWelcomedUser(emailToSave).catch(() => {});
         }
 
         await syncUserToBackendFirestore(uid, {
@@ -1938,6 +1840,59 @@ function sanitize(input: unknown): string {
 // (never reads the spoofable first x-forwarded-for entry)
 const getClientIp = (req: express.Request): string => resolveTrustedClientIp(req);
 
+function escapeAuditAlertHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Append-only audit log writer: fire-and-forget, never throws, strips secrets, masks phones/emails,
+// and triggers Resend admin alerts on failed login bursts, refund bursts, and webhook signature failures.
+const writeAuditLog = createAuditLogger({
+  resolveIp: getClientIp,
+  insertRow: async (row) => {
+    const sb = getServerSupabase();
+    if (!sb || !hasValidSupabaseServiceRoleKey()) {
+      return;
+    }
+    try {
+      const { error } = await sb.from("audit_logs").insert([row]);
+      if (error && !String(error.message || "").includes("does not exist")) {
+        console.warn("[AuditLog] Supabase insert notice:", error.message);
+      }
+    } catch {
+      // Never throw or block calling request
+    }
+  },
+  sendAlert: async (alert: AuditAlertEvent) => {
+    const recipients =
+      ORDER_ADMIN_EMAILS.length > 0
+        ? ORDER_ADMIN_EMAILS
+        : ADMIN_EMAILS.length > 0
+          ? ADMIN_EMAILS
+          : [OFFICIAL_EMAIL];
+    const detailsJson = JSON.stringify(alert.details || {}, null, 2);
+    const html = `
+      <div style="font-family: sans-serif; max-width: 620px; margin: 0 auto; padding: 20px; border: 1px solid #fecaca; border-radius: 8px; background: #fff;">
+        <h2 style="color: #b91c1c; margin-top: 0;">${escapeAuditAlertHtml(alert.subject)}</h2>
+        <p style="color: #0f172a; font-size: 14px; line-height: 1.5;">${escapeAuditAlertHtml(alert.summary)}</p>
+        <pre style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px; font-size: 12px; overflow-x: auto; color: #334155;">${escapeAuditAlertHtml(detailsJson)}</pre>
+        <p style="color: #64748b; font-size: 12px;">Alert cooldown: 30 minutes per alert type. Review /admin/audit-logs for full event history.</p>
+      </div>
+    `;
+    await dispatchResendEmail({
+      type: "alert",
+      to: recipients,
+      subject: alert.subject,
+      html,
+      text: `${alert.summary}\n\n${detailsJson}`
+    });
+  }
+});
+
 // apiLimiter: 5000 requests per 15 minutes, applied to all general /api/ routes
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
@@ -1975,6 +1930,19 @@ const emailOtpLimiter = rateLimit({
   message: {
     success: false,
     message: "Too many OTP requests from this connection. Please wait a few minutes before trying again."
+  },
+  handler: (req, res, _next, options) => {
+    writeAuditLog(req, {
+      actorType: "anonymous",
+      actorId: req.body?.email || null,
+      action: "auth.otp_rate_limit",
+      entityType: "rate_limit",
+      entityId: "emailOtpLimiter",
+      outcome: "denied",
+      severity: "warn",
+      metadata: { limiter: "emailOtpLimiter", path: req.originalUrl || req.path }
+    });
+    res.status(options.statusCode).json(options.message);
   }
 });
 
@@ -2025,6 +1993,19 @@ const otpVerifyLimiter = rateLimit({
   message: {
     success: false,
     error: "Too many OTP verification attempts from this network. Please wait a few minutes before trying again."
+  },
+  handler: (req, res, _next, options) => {
+    writeAuditLog(req, {
+      actorType: "anonymous",
+      actorId: req.body?.email || req.body?.phone || null,
+      action: "auth.otp_rate_limit",
+      entityType: "rate_limit",
+      entityId: "otpVerifyLimiter",
+      outcome: "denied",
+      severity: "warn",
+      metadata: { limiter: "otpVerifyLimiter", path: req.originalUrl || req.path }
+    });
+    res.status(options.statusCode).json(options.message);
   }
 });
 
@@ -2039,6 +2020,19 @@ const phoneResolveLimiter = rateLimit({
   message: {
     success: false,
     message: "Lookup rate limit exceeded. Please wait a few minutes before trying again."
+  },
+  handler: (req, res, _next, options) => {
+    writeAuditLog(req, {
+      actorType: "anonymous",
+      actorId: req.body?.phone || null,
+      action: "auth.otp_rate_limit",
+      entityType: "rate_limit",
+      entityId: "phoneResolveLimiter",
+      outcome: "denied",
+      severity: "warn",
+      metadata: { limiter: "phoneResolveLimiter", path: req.originalUrl || req.path }
+    });
+    res.status(options.statusCode).json(options.message);
   }
 });
 
@@ -2053,6 +2047,19 @@ const loginRateLimiter = rateLimit({
   message: {
     success: false,
     error: "Too many login attempts from this network. Please wait 15 minutes before trying again or sign in with OTP."
+  },
+  handler: (req, res, _next, options) => {
+    writeAuditLog(req, {
+      actorType: "anonymous",
+      actorId: req.body?.identifier || null,
+      action: "auth.otp_rate_limit",
+      entityType: "rate_limit",
+      entityId: "loginRateLimiter",
+      outcome: "denied",
+      severity: "warn",
+      metadata: { limiter: "loginRateLimiter", path: req.originalUrl || req.path }
+    });
+    res.status(options.statusCode).json(options.message);
   }
 });
 
@@ -2148,6 +2155,15 @@ async function isAuthorizedAdminOrSecret(req: express.Request): Promise<boolean>
 async function requireAdminOrSecret(req: express.Request, res: express.Response, next: express.NextFunction) {
   const isAuthorized = await isAuthorizedAdminOrSecret(req);
   if (!isAuthorized) {
+    writeAuditLog(req, {
+      actorType: "admin",
+      action: "auth.admin_login",
+      entityType: "admin_route",
+      entityId: req.originalUrl || req.path,
+      outcome: "failure",
+      severity: "warn",
+      metadata: { method: req.method, path: req.originalUrl || req.path, reason: "invalid_or_missing_admin_secret" }
+    });
     return res.status(401).json({
       success: false,
       message: "Unauthorized: Access restricted to administrators."
@@ -3592,6 +3608,22 @@ async function startServer() {
       // Immediately purge server cache so all connected clients get the new product instantly
       catalogCache = null;
 
+      writeAuditLog(req, {
+        actorType: "admin",
+        action: "product.upsert",
+        entityType: "product",
+        entityId: String(savedProduct?.id || ""),
+        after: {
+          name: savedProduct?.name,
+          price: savedProduct?.price,
+          mrp: savedProduct?.mrp,
+          stock_quantity: savedProduct?.stock_quantity,
+          category: savedProduct?.category
+        },
+        outcome: "success",
+        severity: "info"
+      });
+
       console.log(`[Server] Product added successfully: ${savedProduct.name} (${savedProduct.id})`);
       return res.status(201).json({
         success: true,
@@ -3616,12 +3648,39 @@ async function startServer() {
         return res.status(503).json({ success: false, message: "Database connection not available." });
       }
 
+      let beforeProduct: any = null;
+      try {
+        const { data: existingProd } = await sb
+          .from("products")
+          .select("id, name, price, mrp, stock_quantity")
+          .eq("id", productId)
+          .maybeSingle();
+        beforeProduct = existingProd || null;
+      } catch {}
+
       const { data, error } = await sb.from("products").update(updates).eq("id", productId).select().single();
       if (error) {
         return res.status(500).json({ success: false, message: error.message });
       }
 
       catalogCache = null;
+      writeAuditLog(req, {
+        actorType: "admin",
+        action: "product.update",
+        entityType: "product",
+        entityId: String(productId),
+        before: beforeProduct,
+        after: {
+          id: data?.id,
+          name: data?.name,
+          price: data?.price,
+          mrp: data?.mrp,
+          stock_quantity: data?.stock_quantity
+        },
+        outcome: "success",
+        severity: "info",
+        metadata: { updatedFields: Object.keys(updates).filter((k) => k !== "updated_at") }
+      });
       return res.json({ success: true, message: "Product updated successfully", product: data });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || "Failed to update product." });
@@ -3637,12 +3696,31 @@ async function startServer() {
         return res.status(503).json({ success: false, message: "Database connection not available." });
       }
 
+      let beforeProduct: any = null;
+      try {
+        const { data: existingProd } = await sb
+          .from("products")
+          .select("id, name, price, mrp, stock_quantity")
+          .eq("id", productId)
+          .maybeSingle();
+        beforeProduct = existingProd || null;
+      } catch {}
+
       const { error } = await sb.from("products").delete().eq("id", productId);
       if (error) {
         return res.status(500).json({ success: false, message: error.message });
       }
 
       catalogCache = null;
+      writeAuditLog(req, {
+        actorType: "admin",
+        action: "product.delete",
+        entityType: "product",
+        entityId: String(productId),
+        before: beforeProduct,
+        outcome: "success",
+        severity: "warn"
+      });
       return res.json({ success: true, message: `Product ${productId} deleted successfully` });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || "Failed to delete product." });
@@ -3862,12 +3940,13 @@ async function startServer() {
     try {
       const body = req.body || {};
       const updatedBy = req.headers["x-client-id"] || req.headers["x-user-email"] || "backend_app";
+      const beforePolicy = getServerFeePolicy();
       
       // If adding/updating a single product charge: { productId, charge }
       if (body.productId && (typeof body.charge === "number" || typeof body.productCharge === "number")) {
         const prodId = String(body.productId);
         const charge = Number(body.charge ?? body.productCharge);
-        const current = getServerFeePolicy();
+        const current = beforePolicy;
         const nextProductCharges = { ...current.productCharges };
         if (charge <= 0) {
           delete nextProductCharges[prodId];
@@ -3875,6 +3954,17 @@ async function startServer() {
           nextProductCharges[prodId] = charge;
         }
         const updated = updateServerFeePolicy({ productCharges: nextProductCharges }, String(updatedBy));
+        writeAuditLog(req, {
+          actorType: "admin",
+          actorId: String(updatedBy),
+          action: "settings.fee_policy_update",
+          entityType: "fee_settings",
+          entityId: prodId,
+          before: { productCharge: beforePolicy.productCharges?.[prodId] ?? null },
+          after: { productCharge: charge <= 0 ? null : charge },
+          outcome: "success",
+          severity: "info"
+        });
         return res.json({
           success: true,
           message: `Product ${prodId} charge set to ₹${charge}`,
@@ -3885,10 +3975,21 @@ async function startServer() {
       // If removing a product charge: { removeProductId: "xyz" }
       if (body.removeProductId) {
         const prodId = String(body.removeProductId);
-        const current = getServerFeePolicy();
+        const current = beforePolicy;
         const nextProductCharges = { ...current.productCharges };
         delete nextProductCharges[prodId];
         const updated = updateServerFeePolicy({ productCharges: nextProductCharges }, String(updatedBy));
+        writeAuditLog(req, {
+          actorType: "admin",
+          actorId: String(updatedBy),
+          action: "settings.fee_policy_update",
+          entityType: "fee_settings",
+          entityId: prodId,
+          before: { productCharge: beforePolicy.productCharges?.[prodId] ?? null },
+          after: { productCharge: null },
+          outcome: "success",
+          severity: "info"
+        });
         return res.json({
           success: true,
           message: `Product ${prodId} charge removed`,
@@ -3897,6 +3998,17 @@ async function startServer() {
       }
 
       const updated = updateServerFeePolicy(body, String(updatedBy));
+      writeAuditLog(req, {
+        actorType: "admin",
+        actorId: String(updatedBy),
+        action: "settings.fee_policy_update",
+        entityType: "fee_settings",
+        entityId: "fee_policy",
+        before: beforePolicy,
+        after: updated,
+        outcome: "success",
+        severity: "info"
+      });
       return res.json({
         success: true,
         message: "Fee policy and charges settings updated successfully",
@@ -3912,7 +4024,19 @@ async function startServer() {
     try {
       const body = req.body || {};
       const updatedBy = req.headers["x-client-id"] || req.headers["x-user-email"] || "backend_app";
+      const beforePolicy = getServerFeePolicy();
       const updated = updateServerFeePolicy(body, String(updatedBy));
+      writeAuditLog(req, {
+        actorType: "admin",
+        actorId: String(updatedBy),
+        action: "settings.fee_policy_update",
+        entityType: "fee_settings",
+        entityId: "fee_policy",
+        before: beforePolicy,
+        after: updated,
+        outcome: "success",
+        severity: "info"
+      });
       return res.json({
         success: true,
         message: "Fee policy and charges settings updated successfully",
@@ -4262,6 +4386,21 @@ async function startServer() {
 
       // If Razorpay order amount / currency / paid-amount check failed, order has been saved as "pending"; reject with 400
       if (razorpayAmountVerificationError) {
+        writeAuditLog(req, {
+          actorType: "customer",
+          actorId: authenticatedUserId,
+          action: "order.create",
+          entityType: "order",
+          entityId: String(orderDbId),
+          after: {
+            totalAmount: serverGrandTotal,
+            paymentMethod: authoritativeOrder.paymentMethod,
+            paymentStatus: "pending"
+          },
+          outcome: "failure",
+          severity: "warn",
+          metadata: { reason: razorpayAmountVerificationError }
+        });
         return res.status(400).json({
           success: false,
           orderId: orderDbId,
@@ -4348,6 +4487,26 @@ async function startServer() {
           orderId: authoritativeOrder.id,
           response: orderResponse,
           timestamp: Date.now()
+        });
+      }
+
+      if (!isExistingSameUserOrder) {
+        writeAuditLog(req, {
+          actorType: "customer",
+          actorId: authenticatedUserId,
+          action: "order.create",
+          entityType: "order",
+          entityId: String(authoritativeOrder.id),
+          after: {
+            totalAmount: serverGrandTotal,
+            paymentMethod: authoritativeOrder.paymentMethod,
+            paymentStatus: authoritativeOrder.paymentStatus,
+            status: authoritativeOrder.status,
+            itemCount: formattedServerItems.length,
+            pincode: authoritativeOrder.pincode
+          },
+          outcome: "success",
+          severity: "info"
         });
       }
 
@@ -4540,15 +4699,14 @@ async function startServer() {
         return res.status(400).json({ success: false, message: "Order ID is required." });
       }
 
-      // 1. Check local assignment store
-      const localAssignments = loadRiderAssignmentsFile();
-      const localRider = localAssignments[orderId];
-      if (localRider && localRider.name) {
+      // 1. Check Supabase rider_assignments table (service-role)
+      const storedRider = await supabaseRuntimeStore.getRiderAssignment(orderId);
+      if (storedRider && storedRider.name) {
         return res.status(200).json({
           success: true,
           assigned: true,
           orderId,
-          rider: localRider
+          rider: storedRider
         });
       }
 
@@ -4569,9 +4727,8 @@ async function startServer() {
           avatar_url: null,
           assignedAt: live.updatedAt
         };
-        // Cache to store
-        localAssignments[orderId] = liveRiderObj;
-        writeRiderAssignmentsFile(localAssignments);
+        // Persist to Supabase rider_assignments
+        await supabaseRuntimeStore.upsertRiderAssignment(orderId, liveRiderObj);
 
         return res.status(200).json({
           success: true,
@@ -4647,9 +4804,8 @@ async function startServer() {
                   assignedAt: partner.assigned_at || new Date().toISOString()
                 };
 
-                // Cache in local store
-                localAssignments[orderId] = riderObj;
-                writeRiderAssignmentsFile(localAssignments);
+                // Persist to Supabase rider_assignments
+                await supabaseRuntimeStore.upsertRiderAssignment(orderId, riderObj);
 
                 return res.status(200).json({
                   success: true,
@@ -4709,9 +4865,8 @@ async function startServer() {
         assignedAt: new Date().toISOString()
       };
 
-      const localAssignments = loadRiderAssignmentsFile();
-      localAssignments[orderId] = riderObj;
-      writeRiderAssignmentsFile(localAssignments);
+      const previousRider = await supabaseRuntimeStore.getRiderAssignment(orderId);
+      await supabaseRuntimeStore.upsertRiderAssignment(orderId, riderObj);
 
       // Also update in-memory liveRiderLocations name
       const existingLoc = liveRiderLocations.get(orderId);
@@ -4735,6 +4890,17 @@ async function startServer() {
         }
       }
 
+      writeAuditLog(req, {
+        actorType: "admin",
+        action: "order.assign_rider",
+        entityType: "order",
+        entityId: String(orderId),
+        before: previousRider ? { id: previousRider.id, name: previousRider.name, vehicleNumber: previousRider.vehicleNumber } : null,
+        after: { id: riderObj.id, name: riderObj.name, phone: riderObj.phone, vehicleNumber: riderObj.vehicleNumber },
+        outcome: "success",
+        severity: "info"
+      });
+
       return res.status(200).json({
         success: true,
         assigned: true,
@@ -4752,12 +4918,11 @@ async function startServer() {
   });
 
   // GET /api/orders/:id/reviews -> Fetch submitted reviews for this order
-  app.get("/api/orders/:id/reviews", (req, res) => {
+  app.get("/api/orders/:id/reviews", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
       const orderId = req.params.id;
-      const allReviews = loadOrderReviewsFile();
-      const orderRev = allReviews[orderId] || {};
+      const orderRev = await supabaseRuntimeStore.getOrderReviews(orderId);
       return res.status(200).json({
         success: true,
         orderId,
@@ -4783,9 +4948,6 @@ async function startServer() {
         return res.status(400).json({ success: false, message: "Valid rating between 1 and 5 is required." });
       }
 
-      const allReviews = loadOrderReviewsFile();
-      const current = allReviews[orderId] || { orderId };
-
       const riderReview = {
         rating: Math.round(numRating),
         comment: (comment || "").trim(),
@@ -4795,9 +4957,7 @@ async function startServer() {
         createdAt: new Date().toISOString()
       };
 
-      current.riderReview = riderReview;
-      allReviews[orderId] = current;
-      writeOrderReviewsFile(allReviews);
+      await supabaseRuntimeStore.upsertRiderReview(orderId, riderReview);
 
       return res.status(200).json({
         success: true,
@@ -4821,9 +4981,6 @@ async function startServer() {
         return res.status(400).json({ success: false, message: "Valid rating between 1 and 5 is required." });
       }
 
-      const allReviews = loadOrderReviewsFile();
-      const current = allReviews[orderId] || { orderId };
-
       const productReview = {
         rating: Math.round(numRating),
         comment: (comment || "").trim(),
@@ -4833,9 +4990,7 @@ async function startServer() {
         createdAt: new Date().toISOString()
       };
 
-      current.productReview = productReview;
-      allReviews[orderId] = current;
-      writeOrderReviewsFile(allReviews);
+      await supabaseRuntimeStore.upsertProductReview(orderId, productReview);
 
       // Also attempt to push to Supabase reviews table if products exist
       const sb = getServerSupabase();
@@ -5217,6 +5372,15 @@ async function startServer() {
         String(razorpay_signature || "").startsWith("sig_test_");
 
       if (isTestOrder && isLiveMode) {
+        writeAuditLog(req, {
+          actorType: "customer",
+          action: "payment.razorpay_verify",
+          entityType: "payment",
+          entityId: String(razorpay_order_id),
+          outcome: "failure",
+          severity: "warn",
+          metadata: { paymentId: razorpay_payment_id, reason: "simulated_test_signature_in_production" }
+        });
         return res.status(403).json({
           success: false,
           verified: false,
@@ -5226,6 +5390,15 @@ async function startServer() {
 
       // Test sandbox shortcut (only in non-production development without live keys)
       if (isTestOrder && !isLiveMode) {
+        writeAuditLog(req, {
+          actorType: "customer",
+          action: "payment.razorpay_verify",
+          entityType: "payment",
+          entityId: String(razorpay_order_id),
+          outcome: "success",
+          severity: "info",
+          metadata: { paymentId: razorpay_payment_id, sandbox: true }
+        });
         return res.status(200).json({
           success: true,
           verified: true,
@@ -5236,6 +5409,15 @@ async function startServer() {
       }
 
       if (!razorpay_signature) {
+        writeAuditLog(req, {
+          actorType: "customer",
+          action: "payment.razorpay_verify",
+          entityType: "payment",
+          entityId: String(razorpay_order_id),
+          outcome: "failure",
+          severity: "warn",
+          metadata: { paymentId: razorpay_payment_id, reason: "missing_signature" }
+        });
         return res.status(400).json({
           success: false,
           verified: false,
@@ -5267,12 +5449,31 @@ async function startServer() {
         crypto.timingSafeEqual(genBuf, sigBuf);
 
       if (!isValid) {
+        writeAuditLog(req, {
+          actorType: "customer",
+          action: "payment.razorpay_verify",
+          entityType: "payment",
+          entityId: String(razorpay_order_id),
+          outcome: "failure",
+          severity: "error",
+          metadata: { paymentId: razorpay_payment_id, reason: "invalid_signature" }
+        });
         return res.status(400).json({
           success: false,
           verified: false,
           message: "Invalid payment signature. Verification failed."
         });
       }
+
+      writeAuditLog(req, {
+        actorType: "customer",
+        action: "payment.razorpay_verify",
+        entityType: "payment",
+        entityId: String(razorpay_order_id),
+        outcome: "success",
+        severity: "info",
+        metadata: { paymentId: razorpay_payment_id }
+      });
 
       return res.status(200).json({
         success: true,
@@ -5283,6 +5484,15 @@ async function startServer() {
       });
     } catch (err: any) {
       console.error("Razorpay payment verification error:", err);
+      writeAuditLog(req, {
+        actorType: "customer",
+        action: "payment.razorpay_verify",
+        entityType: "payment",
+        entityId: req.body?.razorpay_order_id ? String(req.body.razorpay_order_id) : null,
+        outcome: "failure",
+        severity: "error",
+        metadata: { reason: err?.message || "verify_exception" }
+      });
       return res.status(500).json({
         success: false,
         verified: false,
@@ -5408,6 +5618,17 @@ async function startServer() {
       // Dev-only sandbox test refund (strictly disallowed when NODE_ENV === "production")
       if (canSimulate) {
         const mockRefundId = `rfnd_test_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        writeAuditLog(req, {
+          actorType: isAuthAdmin ? "admin" : "customer",
+          actorId: authUser?.id || null,
+          action: "payment.refund",
+          entityType: "order",
+          entityId: cleanOrderId || cleanPaymentId || null,
+          after: { refundId: mockRefundId, amount: effectiveAmount || 0, status: "processed", simulated: true },
+          outcome: "success",
+          severity: "warn",
+          metadata: { paymentId: cleanPaymentId, reason }
+        });
         return res.status(200).json({
           success: true,
           refundId: mockRefundId,
@@ -5471,6 +5692,23 @@ async function startServer() {
 
         const refundResult = await razorpay.payments.refund(targetPaymentId, refundPayload);
 
+        writeAuditLog(req, {
+          actorType: isAuthAdmin ? "admin" : "customer",
+          actorId: authUser?.id || null,
+          action: "payment.refund",
+          entityType: "order",
+          entityId: cleanOrderId || targetPaymentId,
+          after: {
+            refundId: refundResult.id,
+            status: refundResult.status || "processed",
+            amount: refundResult.amount ? refundResult.amount / 100 : effectiveAmount,
+            paymentId: targetPaymentId
+          },
+          outcome: "success",
+          severity: "warn",
+          metadata: { reason }
+        });
+
         return res.status(200).json({
           success: true,
           refundId: refundResult.id,
@@ -5487,6 +5725,16 @@ async function startServer() {
           apiErr?.error?.description ||
           apiErr?.message ||
           "Razorpay refund request failed.";
+        writeAuditLog(req, {
+          actorType: isAuthAdmin ? "admin" : "customer",
+          actorId: authUser?.id || null,
+          action: "payment.refund",
+          entityType: "order",
+          entityId: cleanOrderId || targetPaymentId,
+          outcome: "failure",
+          severity: "error",
+          metadata: { paymentId: targetPaymentId, amount: effectiveAmount, error: errorMessage }
+        });
         return res.status(apiErr?.statusCode || 400).json({
           success: false,
           error: errorMessage,
@@ -5522,12 +5770,30 @@ async function startServer() {
       const webhookSignature = req.headers["x-razorpay-signature"];
       if (typeof webhookSignature !== "string" || !webhookSignature.trim()) {
         console.warn("[Razorpay Webhook] Missing x-razorpay-signature header.");
+        writeAuditLog(req, {
+          actorType: "webhook",
+          action: "payment.webhook",
+          entityType: "webhook",
+          entityId: "razorpay",
+          outcome: "failure",
+          severity: "critical",
+          metadata: { reason: "missing_signature_header" }
+        });
         return res.status(400).json({ error: "Missing x-razorpay-signature header." });
       }
 
       const rawBody: Buffer | undefined = (req as any).rawBody;
       if (!Buffer.isBuffer(rawBody) || rawBody.length === 0) {
         console.warn("[Razorpay Webhook] Missing raw request body for signature verification.");
+        writeAuditLog(req, {
+          actorType: "webhook",
+          action: "payment.webhook",
+          entityType: "webhook",
+          entityId: "razorpay",
+          outcome: "failure",
+          severity: "critical",
+          metadata: { reason: "missing_raw_body" }
+        });
         return res.status(400).json({ error: "Missing raw request body." });
       }
 
@@ -5539,12 +5805,34 @@ async function startServer() {
 
       if (!isSignatureValid) {
         console.warn("[Razorpay Webhook] Invalid webhook signature received.");
+        writeAuditLog(req, {
+          actorType: "webhook",
+          action: "payment.webhook",
+          entityType: "webhook",
+          entityId: "razorpay",
+          outcome: "failure",
+          severity: "critical",
+          metadata: { reason: "invalid_signature", event: req.body?.event || null }
+        });
         return res.status(400).json({ error: "Invalid webhook signature." });
       }
 
       const event = req.body?.event;
       const payload = req.body?.payload;
       console.log(`[Razorpay Webhook] Event received: ${event}`);
+
+      writeAuditLog(req, {
+        actorType: "webhook",
+        action: "payment.webhook",
+        entityType: "webhook",
+        entityId: String(payload?.payment?.entity?.order_id || payload?.order?.entity?.id || "razorpay"),
+        outcome: "success",
+        severity: "info",
+        metadata: {
+          event: event || "unknown",
+          paymentId: payload?.payment?.entity?.id || null
+        }
+      });
 
       if (event === "payment.captured" || event === "order.paid") {
         const paymentEntity = payload?.payment?.entity;
@@ -5605,6 +5893,21 @@ async function startServer() {
                 if (updateErr) {
                   console.warn("[Razorpay Webhook] Notice updating order in Supabase:", updateErr.message);
                 } else {
+                  writeAuditLog(req, {
+                    actorType: "webhook",
+                    action: "order.status_change",
+                    entityType: "order",
+                    entityId: String(existingOrder?.id || razorpayOrderId),
+                    before: existingOrder ? { status: existingOrder.status, payment_status: existingOrder.payment_status } : null,
+                    after: {
+                      status: decision.setStatusAccepted ? "accepted" : existingOrder?.status,
+                      payment_status: "paid",
+                      payment_id: paymentId
+                    },
+                    outcome: "success",
+                    severity: "info",
+                    metadata: { source: "razorpay_webhook", event }
+                  });
                   console.log(
                     `[Razorpay Webhook] Order ${razorpayOrderId} updated to payment_status='paid'${decision.setStatusAccepted ? " (status='accepted')" : " (status preserved)"} in Supabase.`
                   );
@@ -5774,6 +6077,16 @@ async function startServer() {
         }
       }
 
+      writeAuditLog(req, {
+        actorType: isAuthAdmin ? "admin" : "customer",
+        actorId: authUser?.id || null,
+        action: "order.delete",
+        entityType: "order",
+        entityId: String(verifiedOrderDbId || orderId),
+        outcome: "success",
+        severity: "warn"
+      });
+
       return res.status(200).json({
         success: true,
         orderId,
@@ -5890,6 +6203,17 @@ async function startServer() {
         }
       }
 
+      writeAuditLog(req, {
+        actorType: isAuthAdmin ? "admin" : "customer",
+        actorId: authUser?.id || (userId ? String(userId) : null),
+        action: "order.clear",
+        entityType: "order",
+        entityId: userId ? String(userId) : authUser?.id || "bulk",
+        outcome: "success",
+        severity: "warn",
+        metadata: { hasEmailFilter: Boolean(email), hasPhoneFilter: Boolean(phone) }
+      });
+
       return res.status(200).json({
         success: true,
         message: "All order history records cleared successfully."
@@ -5937,6 +6261,21 @@ async function startServer() {
           console.warn("[Server POST /api/orders/clear DB Notice]:", dbErr);
         }
       }
+
+      writeAuditLog(req, {
+        actorType: isAuthAdmin ? "admin" : "customer",
+        actorId: authUser?.id || (userId ? String(userId) : null),
+        action: "order.clear",
+        entityType: "order",
+        entityId: userId ? String(userId) : authUser?.id || "bulk",
+        outcome: "success",
+        severity: "warn",
+        metadata: {
+          orderIdCount: Array.isArray(orderIds) ? orderIds.length : 0,
+          hasEmailFilter: Boolean(email),
+          hasPhoneFilter: Boolean(phone)
+        }
+      });
 
       return res.status(200).json({
         success: true,
@@ -6169,6 +6508,17 @@ async function startServer() {
         }
       }
 
+      writeAuditLog(req, {
+        actorType: isAuthAdmin ? "admin" : "customer",
+        actorId: userId || email || cleanPhone || null,
+        action: "account.delete",
+        entityType: "account",
+        entityId: userId || email || cleanPhone || null,
+        outcome: "success",
+        severity: "warn",
+        metadata: { reason: reason || "User permanent deletion request", phone: cleanPhone || null, email: email || null }
+      });
+
       return res.status(200).json({
         success: true,
         deleted: true,
@@ -6314,6 +6664,23 @@ async function startServer() {
         console.warn("[Server Admin Email Notification Notice]:", mailErr);
       }
 
+      writeAuditLog(req, {
+        actorType: "customer",
+        actorId: userId || email || cleanPhone || null,
+        action: "account.deletion_request",
+        entityType: "account_deletion_request",
+        entityId: requestId,
+        after: {
+          status: "pending_admin_review",
+          scheduledDeletionDate: scheduledDate.toISOString(),
+          phone: cleanPhone || null,
+          email: email || null
+        },
+        outcome: "success",
+        severity: "warn",
+        metadata: { reason: reason || "User requested account closure" }
+      });
+
       return res.status(200).json({
         success: true,
         requestId,
@@ -6361,6 +6728,17 @@ async function startServer() {
           console.warn("[Server Cancel Deletion Notice]:", dbErr);
         }
       }
+
+      writeAuditLog(req, {
+        actorType: "customer",
+        actorId: userId || email || phone || null,
+        action: "account.deletion_request_cancel",
+        entityType: "account_deletion_request",
+        entityId: targetReq?.requestId || requestId || null,
+        after: { status: "cancelled_by_user" },
+        outcome: "success",
+        severity: "info"
+      });
 
       return res.status(200).json({
         success: true,
@@ -6471,12 +6849,37 @@ async function startServer() {
         serverProfileStore.set(cleanEmailLower, profileRecord);
 
         // Profile synchronization only - never dispatch emails from profile sync
-        recordWelcomedUser(cleanEmailLower);
+        void recordWelcomedUser(cleanEmailLower).catch(() => {});
       }
 
       if (serverFirestore && user_id) {
         syncUserToBackendFirestore(user_id, profileRecord).catch(() => {});
       }
+
+      const phoneChanged = Boolean(mergedPhone && existingRow?.phone !== mergedPhone);
+      const emailChanged = Boolean(mergedEmail && existingRow?.email !== mergedEmail);
+      writeAuditLog(req, {
+        actorType: "customer",
+        actorId: profileRecord.user_id,
+        action: "profile.update",
+        entityType: "user_profile",
+        entityId: profileRecord.user_id,
+        before: existingRow
+          ? {
+              phone: existingRow.phone || null,
+              email: existingRow.email || null,
+              full_name: existingRow.full_name || existingRow.name || null
+            }
+          : null,
+        after: {
+          phone: profileRecord.phone || null,
+          email: profileRecord.email || null,
+          full_name: profileRecord.full_name || null
+        },
+        outcome: "success",
+        severity: "info",
+        metadata: { phoneChanged, emailChanged }
+      });
 
       return res.status(200).json({ success: true, message: "Profile synchronized", profile: profileRecord });
     } catch (err: any) {
@@ -6703,6 +7106,22 @@ async function startServer() {
         }
       }
 
+      writeAuditLog(req, {
+        actorType: "customer",
+        actorId: normalizedAddress.user_id || normalizedAddress.receiverPhone || normalizedAddress.receiverEmail || null,
+        action: "profile.address_upsert",
+        entityType: "saved_address",
+        entityId: normalizedAddress.id,
+        after: {
+          tag: normalizedAddress.tag,
+          area: normalizedAddress.area?.name || null,
+          pincode: normalizedAddress.area?.pincode || null,
+          receiverPhone: normalizedAddress.receiverPhone || null
+        },
+        outcome: "success",
+        severity: "info"
+      });
+
       return res.status(200).json({
         success: true,
         address: normalizedAddress,
@@ -6741,6 +7160,15 @@ async function startServer() {
         }
       }
 
+      writeAuditLog(req, {
+        actorType: "customer",
+        action: "profile.address_delete",
+        entityType: "saved_address",
+        entityId: String(addressId),
+        outcome: "success",
+        severity: "info"
+      });
+
       return res.status(200).json({
         success: true,
         message: `Address #${addressId} deleted from server.`
@@ -6775,6 +7203,15 @@ async function startServer() {
           console.warn("[Server Address Delete Fallback Supabase Notice]:", sbErr);
         }
       }
+
+      writeAuditLog(req, {
+        actorType: "customer",
+        action: "profile.address_delete",
+        entityType: "saved_address",
+        entityId: String(id),
+        outcome: "success",
+        severity: "info"
+      });
 
       return res.status(200).json({
         success: true,
@@ -7041,7 +7478,7 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
           ];
         }
 
-        recordDeliveredEmailSent(order.id || order.order_id || order.orderId, to);
+        await recordDeliveredEmailSent(order.id || order.order_id || order.orderId, to);
       } else if (type === "order_confirmation" && order) {
         subject = subject || `⚡ Order Confirmed #${order.id} - SmartRun Express Kolkata`;
         html = html || generateOrderEmailHtml(order, customerName || order.customerName || "Customer", false);
@@ -7134,7 +7571,7 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
       }
 
       // Check deduplication
-      if (!force && isDeliveredEmailSent(orderId)) {
+      if (!force && (await isDeliveredEmailSent(orderId))) {
         return res.status(200).json({
           success: true,
           message: "Delivered order email and invoice PDF already sent to customer.",
@@ -7190,7 +7627,18 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
         attachments
       });
 
-      recordDeliveredEmailSent(orderId, recipientEmail);
+      await recordDeliveredEmailSent(orderId, recipientEmail);
+
+      writeAuditLog(req, {
+        actorType: "system",
+        action: "order.status_change",
+        entityType: "order",
+        entityId: String(orderId),
+        after: { status: "delivered", deliveryEmailSent: true },
+        outcome: "success",
+        severity: "info",
+        metadata: { email: recipientEmail }
+      });
 
       return res.status(200).json({
         success: true,
@@ -7647,8 +8095,8 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
 
       const emailDocId = buildKnownLoginIpDocId(cleanEmail);
 
-      // 1. Check in-memory deduplication store
-      if (!force && isUserWelcomed(cleanEmail)) {
+      // 1. Check Supabase welcomed_users deduplication store
+      if (!force && (await isUserWelcomed(cleanEmail))) {
         return res.status(200).json({
           success: true,
           message: "Welcome email already delivered to this user.",
@@ -7671,7 +8119,7 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
               const createdAt = existingProfile.created_at ? new Date(existingProfile.created_at).getTime() : 0;
               const isRecentRegistration = createdAt > 0 && (Date.now() - createdAt) < 5 * 60 * 1000; // within 5 mins
               if (!isNewAccount || !isRecentRegistration) {
-                recordWelcomedUser(cleanEmail);
+                await recordWelcomedUser(cleanEmail);
                 return res.status(200).json({
                   success: true,
                   message: "Welcome email skipped: user already has an established account.",
@@ -7688,7 +8136,7 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
           try {
             const userSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users", emailDocId));
             if (userSnap.exists() && userSnap.data()?.welcomed === true) {
-              recordWelcomedUser(cleanEmail);
+              await recordWelcomedUser(cleanEmail);
               return res.status(200).json({
                 success: true,
                 message: "Welcome email skipped: user already recorded as welcomed in database.",
@@ -7715,7 +8163,7 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
         text
       });
 
-      recordWelcomedUser(cleanEmail);
+      await recordWelcomedUser(cleanEmail);
 
       // Persist permanently in Firestore so Cloud Run restarts never forget welcomed users
       if (serverFirestore) {
@@ -7986,6 +8434,17 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
       }
 
       console.log(`[Push Notification Dispatched] to ${targetTokens.length} device(s): ${pushTitle} | ${pushBody}`);
+
+      writeAuditLog(req, {
+        actorType: "admin",
+        action: "order.status_change",
+        entityType: "order",
+        entityId: String(orderId),
+        after: { status: status || "processing" },
+        outcome: "success",
+        severity: "info",
+        metadata: { userId: userId || null, email: userEmail || null, matchedDevices: targetTokens.length }
+      });
 
       return res.json({
         success: true,
@@ -9471,12 +9930,32 @@ Knowledge Base & Service Details:
       }
 
       if (outcome.verified) {
+        writeAuditLog(req, {
+          actorType: "customer",
+          actorId: cleanEmail,
+          action: "profile.email_otp_verify",
+          entityType: "email_otp",
+          entityId: cleanEmail,
+          outcome: "success",
+          severity: "info"
+        });
         return res.json({
           success: true,
           verified: true,
           message: outcome.message
         });
       }
+
+      writeAuditLog(req, {
+        actorType: "customer",
+        actorId: cleanEmail,
+        action: "profile.email_otp_verify",
+        entityType: "email_otp",
+        entityId: cleanEmail,
+        outcome: "failure",
+        severity: "warn",
+        metadata: { attemptsAfterIncrement, limitReached }
+      });
 
       return res.status(outcome.status).json({
         success: false,
@@ -9707,6 +10186,15 @@ Knowledge Base & Service Details:
       const { phone, fullName, preResolvedUserId, firebaseIdToken } = req.body || {};
       const cleanPhone = String(phone || "").replace(/\D/g, "").slice(-10);
       if (!cleanPhone || cleanPhone.length !== 10 || !/^[6-9]\d{9}$/.test(cleanPhone)) {
+        writeAuditLog(req, {
+          actorType: "anonymous",
+          actorId: phone ? String(phone) : null,
+          action: "auth.phone_login",
+          entityType: "session",
+          outcome: "failure",
+          severity: "warn",
+          metadata: { reason: "invalid_phone_format" }
+        });
         return res.status(400).json({ success: false, error: "Invalid 10-digit mobile number." });
       }
 
@@ -9723,6 +10211,16 @@ Knowledge Base & Service Details:
       }
 
       if (!hasValidServerSession && !hasValidFirebaseProof) {
+        writeAuditLog(req, {
+          actorType: "customer",
+          actorId: cleanPhone,
+          action: "auth.phone_login",
+          entityType: "session",
+          entityId: cleanPhone,
+          outcome: "failure",
+          severity: "warn",
+          metadata: { reason: "missing_or_invalid_phone_proof", phone: cleanPhone }
+        });
         return res.status(401).json({
           success: false,
           error: "Phone verification proof is missing or expired. Please verify your OTP again."
@@ -9825,6 +10323,16 @@ Knowledge Base & Service Details:
           mintedSupabaseUser = signInData.user || targetAuthUser;
         } catch (adminErr: any) {
           console.error("[Phone Login Session Provisioning Error]:", adminErr?.message || adminErr);
+          writeAuditLog(req, {
+            actorType: "customer",
+            actorId: effectiveUserId,
+            action: "auth.phone_login",
+            entityType: "session",
+            entityId: effectiveUserId,
+            outcome: "failure",
+            severity: "error",
+            metadata: { reason: "supabase_session_provisioning_failed", phone: cleanPhone }
+          });
           return res.status(500).json({
             success: false,
             error: "Unable to establish authenticated phone session. Please try again."
@@ -9865,6 +10373,21 @@ Knowledge Base & Service Details:
       });
       setServerSessionCookie(req, res, sessionToken);
 
+      writeAuditLog(req, {
+        actorType: "customer",
+        actorId: effectiveUserId,
+        action: "auth.phone_login",
+        entityType: "session",
+        entityId: effectiveUserId,
+        outcome: "success",
+        severity: "info",
+        metadata: {
+          phone: formattedE164,
+          email: resolvedEmail || null,
+          proofMethod: hasValidFirebaseProof ? "firebase_id_token" : "server_session"
+        }
+      });
+
       return res.json({
         success: true,
         email: canonicalEmail,
@@ -9885,6 +10408,15 @@ Knowledge Base & Service Details:
         profile: existing || null
       });
     } catch (err: any) {
+      writeAuditLog(req, {
+        actorType: "anonymous",
+        actorId: req.body?.phone ? String(req.body.phone) : null,
+        action: "auth.phone_login",
+        entityType: "session",
+        outcome: "failure",
+        severity: "error",
+        metadata: { reason: err?.message || "unexpected_error" }
+      });
       return res.status(500).json({
         success: false,
         error: err?.message || "Failed to provision phone login session."
@@ -9911,14 +10443,118 @@ Knowledge Base & Service Details:
       }
       const dryRun = Boolean(req.body?.dryRun);
       const report = await rotateInternalPhoneUserPasswords(sb.auth.admin, { dryRun });
+      writeAuditLog(req, {
+        actorType: "admin",
+        action: "admin.rotate_internal_passwords",
+        entityType: "auth_users",
+        entityId: dryRun ? "dry_run" : "bulk_rotation",
+        after: {
+          dryRun,
+          totalScanned: report.totalScanned,
+          internalFound: report.internalFound,
+          rotatedCount: report.rotatedCount,
+          failedCount: report.failedCount
+        },
+        outcome: report.failedCount === 0 ? "success" : "failure",
+        severity: dryRun ? "info" : "warn"
+      });
       return res.json({
         success: report.failedCount === 0,
         ...report
       });
     } catch (err: any) {
+      writeAuditLog(req, {
+        actorType: "admin",
+        action: "admin.rotate_internal_passwords",
+        entityType: "auth_users",
+        outcome: "failure",
+        severity: "error",
+        metadata: { reason: err?.message || "rotation_failed" }
+      });
       return res.status(500).json({
         success: false,
         error: err?.message || "Failed to rotate internal phone passwords."
+      });
+    }
+  });
+
+  /**
+   * Read-Only Admin Audit Logs Endpoint
+   * GET /api/admin/audit-logs
+   * Guarded by requireAdminOrSecret (x-api-key / x-admin-key).
+   * Filters: actor_id, entity_id, action, from, to, severity, limit (max 200), cursor.
+   */
+  app.get("/api/admin/audit-logs", requireAdminOrSecret, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    try {
+      const parsed = parseAuditLogQuery(req.query as Record<string, unknown>);
+      if ("error" in parsed) {
+        return res.status(400).json({
+          success: false,
+          error: parsed.error
+        });
+      }
+
+      const sb = getServerSupabase();
+      if (!sb || !hasValidSupabaseServiceRoleKey()) {
+        return res.status(503).json({
+          success: false,
+          error: "Audit log database requires a configured SUPABASE_SERVICE_ROLE_KEY."
+        });
+      }
+
+      const { actor_id, entity_id, action, from, to, severity, limit, cursor } = parsed.params;
+
+      let query = sb
+        .from("audit_logs")
+        .select(
+          "id, created_at, actor_type, actor_id, action, entity_type, entity_id, before, after, outcome, severity, ip, user_agent, request_id, metadata"
+        )
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .limit(limit + 1);
+
+      if (actor_id) query = query.eq("actor_id", actor_id);
+      if (entity_id) query = query.eq("entity_id", entity_id);
+      if (action) query = query.eq("action", action);
+      if (severity) query = query.eq("severity", severity);
+      if (from) query = query.gte("created_at", from);
+      if (to) query = query.lte("created_at", to);
+      if (cursor) {
+        // Both cursor.created_at (strict ISO) and cursor.id (strict UUID) are validated in decodeAuditCursor
+        query = query.or(
+          `created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`
+        );
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        return res.status(500).json({
+          success: false,
+          error: error.message || "Failed to query audit logs."
+        });
+      }
+
+      const rows = Array.isArray(data) ? data : [];
+      const hasMore = rows.length > limit;
+      const logs = hasMore ? rows.slice(0, limit) : rows;
+      const lastRow = logs.length > 0 ? logs[logs.length - 1] : null;
+      const nextCursor =
+        hasMore && lastRow?.created_at && lastRow?.id
+          ? encodeAuditCursor(String(lastRow.created_at), String(lastRow.id))
+          : null;
+
+      return res.json({
+        success: true,
+        logs,
+        limit,
+        hasMore,
+        nextCursor
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to retrieve audit logs."
       });
     }
   });
@@ -10173,6 +10809,18 @@ Knowledge Base & Service Details:
         const lockedUntil = newCount >= 5 ? now + 15 * 60 * 1000 : 0;
         failedLoginTracker.set(cleanIdent.toLowerCase(), { count: newCount, lockedUntil });
 
+        const isAdminEmailAttempt = ADMIN_EMAILS.includes(targetEmail.toLowerCase());
+        writeAuditLog(req, {
+          actorType: isAdminEmailAttempt ? "admin" : "customer",
+          actorId: targetEmail,
+          action: isAdminEmailAttempt ? "auth.admin_login" : "auth.login",
+          entityType: "session",
+          entityId: targetEmail,
+          outcome: "failure",
+          severity: newCount >= 5 ? "error" : "warn",
+          metadata: { attemptCount: newCount, locked: newCount >= 5 }
+        });
+
         // Add 300-500ms jitter to defeat side-channel timing analysis
         await new Promise((r) => setTimeout(r, 300 + Math.random() * 200));
 
@@ -10200,6 +10848,7 @@ Knowledge Base & Service Details:
       } catch {}
 
       const userRole: "customer" = "customer";
+      const isAdminEmailLogin = ADMIN_EMAILS.includes(targetEmail.toLowerCase());
 
       // Mint server-authoritative session
       const sessionToken = createServerSessionToken({
@@ -10212,6 +10861,17 @@ Knowledge Base & Service Details:
 
       // Set httpOnly cookie for web browsers
       setServerSessionCookie(req, res, sessionToken);
+
+      writeAuditLog(req, {
+        actorType: isAdminEmailLogin ? "admin" : "customer",
+        actorId: data.user.id,
+        action: isAdminEmailLogin ? "auth.admin_login" : "auth.login",
+        entityType: "session",
+        entityId: data.user.id,
+        outcome: "success",
+        severity: "info",
+        metadata: { email: targetEmail, phone: resolvedPhone || null }
+      });
 
       return res.json({
         success: true,
@@ -11230,6 +11890,17 @@ Knowledge Base & Service Details:
       );
       await persistUserPasskeysToCloud(persistTargetIds, mergedUserCreds);
 
+      writeAuditLog(req, {
+        actorType: "customer",
+        actorId: String(userId),
+        action: "auth.passkey_add",
+        entityType: "passkey",
+        entityId: newCred.id,
+        after: { deviceName: newCred.deviceName },
+        outcome: "success",
+        severity: "info"
+      });
+
       return res.json({
         success: true,
         message: "Passkey registered successfully! You can now use your biometric or screen lock to sign in.",
@@ -11311,6 +11982,17 @@ Knowledge Base & Service Details:
     );
     await persistUserPasskeysToCloud(persistTargetIds, nextUserCreds);
 
+    writeAuditLog(req, {
+      actorType: "customer",
+      actorId: actor.primaryUserId || null,
+      action: "auth.passkey_remove",
+      entityType: "passkey",
+      entityId: String(id),
+      before: matched ? { deviceName: matched.deviceName } : null,
+      outcome: "success",
+      severity: "warn"
+    });
+
     return res.json({ success: true, message: "Passkey removed." });
   });
 
@@ -11377,6 +12059,18 @@ Knowledge Base & Service Details:
         new Set([...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
       );
       await persistUserPasskeysToCloud(persistTargetIds, nextUserCreds);
+
+      writeAuditLog(req, {
+        actorType: "customer",
+        actorId: actor.primaryUserId || null,
+        action: "auth.passkey_rename",
+        entityType: "passkey",
+        entityId: updatedCred.id,
+        before: { deviceName: targetCred.deviceName },
+        after: { deviceName: updatedCred.deviceName },
+        outcome: "success",
+        severity: "info"
+      });
 
       return res.json({
         success: true,

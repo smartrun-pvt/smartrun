@@ -82,8 +82,9 @@ Phone OTP is Firebase Phone Auth only (native `@capacitor-firebase/authenticatio
 
 ## 4. Repository Hygiene, Runtime Data & Android Dev Setup
 
-- **Never Commit Customer or Runtime Data**: Customer data (`data/welcomed_users.json`, `data/order_reviews.json`, `data/rider_assignments.json`, `data/delivered_emails_sent.json`) and scratch logs (`public/assets/aistudio/`, `**/downloaded-logs-*.json`) must **never** be committed to Git. `.gitignore` ignores `data/*.json` with an explicit exception `!data/fee-settings.json`, and `server.ts` automatically creates missing runtime JSON files (`[]` / `{}`) at startup.
-- **Long-Term Storage Plan**: Migrate `welcomed_users`, `order_reviews`, and `rider_assignments` from local JSON files to persistent Supabase tables so Cloud Run instances remain completely stateless.
+- **Never Commit Customer or Runtime Data**: Legacy runtime JSON files (`data/welcomed_users.json`, `data/order_reviews.json`, `data/rider_assignments.json`, `data/delivered_emails_sent.json`) and scratch logs (`public/assets/aistudio/`, `**/downloaded-logs-*.json`) must **never** be committed to Git. `.gitignore` ignores `data/*.json` with an explicit exception `!data/fee-settings.json`.
+- **Stateless Supabase Runtime Persistence**: `welcomed_users`, `order_reviews`, `rider_assignments`, and `delivered_emails_sent` are persisted in Supabase tables (`supabase/migrations/20261128_runtime_data_tables.sql`, RLS enabled with zero public policies, service-role only) via `src/utils/supabaseRuntimeStore.ts`. On startup, `importLegacyRuntimeFilesOnce()` reads any legacy `data/*.json` files present on disk and upserts them once (`ignoreDuplicates: true`) without clobbering newer Supabase rows.
+- **Audit Log Nightly Cleanup & Retention Policy**: The `public.audit_logs` table is strictly append-only (protected by RLS with no policies and `BEFORE UPDATE OR DELETE` / `BEFORE TRUNCATE` immutability triggers). Any future nightly cleanup or archival job **must NEVER delete `audit_logs` rows before 2 years** from `created_at` (minimum 730-day retention).
 - **Android Dev Patching**: After `npm install` on a dev machine, run `npm run patch:android` before building the APK (`postinstall` was removed for Cloud Run).
 
 ---

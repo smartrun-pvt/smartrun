@@ -135,3 +135,37 @@
 - **Headers**: `Cache-Control: public, max-age=1800, s-maxage=3600`
 - **Payload**: Google Merchant Center RSS 2.0 XML (`xmlns:g="http://base.google.com/ns/1.0"`) generated via `generateGoogleMerchantFeed()` synced with `getServerFeePolicy()`. Emits `<g:id>` (`SMARTRUN-<SHORTID>[-<COLORTOKEN>]`), `<g:item_group_id>`, `<g:link>` (with `?color=` for explicit `color_variants`), `<g:mobile_link>`, `<g:canonical_link>`, HTTPS-verified `<g:image_link>` + up to 10 `<g:additional_image_link>` tags, `<g:price>` (list MRP), conditional `<g:sale_price>`, `<g:availability>` (`in_stock` / `out_of_stock`), `<g:brand>`, `<g:mpn>`, `<g:gtin>`, `<g:identifier_exists>`, `<g:google_product_category>`, `<g:shipping_weight>`, `<g:product_highlight>`, `<g:product_detail>`, `<g:shipping>` synced to live checkout rate (`0.00 INR` free delivery default), `<g:return_policy_label>`, and `<g:custom_label_0..3>`.
 
+## 14. GET `/api/admin/audit-logs` (Read-Only Append-Only Audit Log Query)
+- **Auth**: `requireAdminOrSecret` (`x-api-key` or `x-admin-key` matching `API_SECRET_KEY`). Returns `401` on invalid/missing key.
+- **Query Parameters**: `actor_id`, `entity_id`, `action`, `from` (ISO timestamp), `to` (ISO timestamp), `severity` (`info|warn|error|critical`), `limit` (1–200, default 50), `cursor` (base64url keyset token `{ created_at, id }`).
+- **Headers**: `Cache-Control: no-store, no-cache, must-revalidate`
+- **Response (`200 OK`)**:
+  ```json
+  {
+    "success": true,
+    "logs": [
+      {
+        "id": "uuid",
+        "created_at": "2026-11-28T13:00:00.000Z",
+        "actor_type": "customer",
+        "actor_id": "uuid-or-masked",
+        "action": "order.create",
+        "entity_type": "order",
+        "entity_id": "uuid",
+        "before": null,
+        "after": {},
+        "outcome": "success",
+        "severity": "info",
+        "ip": "203.0.113.10",
+        "user_agent": "Mozilla/5.0 ...",
+        "request_id": "uuid",
+        "metadata": {}
+      }
+    ],
+    "limit": 50,
+    "hasMore": false,
+    "nextCursor": null
+  }
+  ```
+
+

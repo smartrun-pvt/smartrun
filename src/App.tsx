@@ -66,6 +66,7 @@ const SitemapPage = lazyWithRetry(() => import('./components/SitemapPage').then(
 const SmartRunAppPage = lazyWithRetry(() => import('./components/SmartRunAppPage').then((m) => ({ default: m.SmartRunAppPage })));
 const DeliveryAreasPage = lazyWithRetry(() => import('./components/DeliveryAreasPage').then((m) => ({ default: m.DeliveryAreasPage })));
 const ContactSupportPage = lazyWithRetry(() => import('./components/ContactSupportPage').then((m) => ({ default: m.ContactSupportPage })));
+const AdminAuditLogsPage = lazyWithRetry(() => import('./components/AdminAuditLogsPage').then((m) => ({ default: m.AdminAuditLogsPage })));
 
 import { supabase } from './lib/supabaseClient';
 import {
@@ -1964,6 +1965,7 @@ export default function App() {
         !location.pathname.startsWith('/support') &&
         !location.pathname.startsWith('/technicians/') &&
         !location.pathname.startsWith('/personal-info') &&
+        !location.pathname.startsWith('/admin') &&
         activeTab !== 'cart' &&
         !selectedProductQuickView && (
         <Header
@@ -2490,6 +2492,9 @@ export default function App() {
               />
             }
           />
+
+          {/* READ-ONLY ADMIN AUDIT LOGS */}
+          <Route path="/admin/audit-logs" element={<AdminAuditLogsPage />} />
 
           {/* Wildcard Fallback */}
           <Route path="*" element={<Navigate to="/" replace />} />
