@@ -40,7 +40,8 @@ import {
 } from "./src/utils/seoHelper";
 import {
   decodeBase64UrlToUtf8,
-  resolveWebAuthnRpConfig
+  resolveWebAuthnRpConfig,
+  sanitizePasskeyDeviceName
 } from "./src/utils/passkeyHelper";
 import { isInternalPhoneEmail } from "./src/utils/phoneSessionSecurity";
 import {
@@ -10859,7 +10860,9 @@ Knowledge Base & Service Details:
         userPhone: phone || undefined,
         counter: credential.counter,
         transports: (response.response as any)?.transports || credential.transports || ["internal"],
-        deviceName: deviceName || "My Device",
+        deviceName: sanitizePasskeyDeviceName(deviceName).valid
+          ? sanitizePasskeyDeviceName(deviceName).name
+          : "My Device",
         createdAt: new Date().toISOString(),
         lastUsedAt: new Date().toISOString()
       };
@@ -10941,6 +10944,73 @@ Knowledge Base & Service Details:
     await persistUserPasskeysToCloud(ownerUserId, nextUserCreds);
 
     return res.json({ success: true, message: "Passkey removed." });
+  });
+
+  // 7. Rename Passkey (updates deviceName in local cache + Firestore + Supabase metadata; requires owner auth)
+  app.patch("/api/auth/passkey/:id", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    try {
+      const actor = await resolveAuthenticatedPasskeyActor(req);
+      if (!actor.authenticated) {
+        return res.status(401).json({ success: false, error: "Authentication required." });
+      }
+
+      const { id } = req.params;
+      const requestedUserId = String(req.body?.userId || req.query.userId || actor.primaryUserId || "").trim();
+      if (!id || !requestedUserId) {
+        return res.status(400).json({ success: false, error: "Passkey ID and User ID are required." });
+      }
+      if (!actor.allowedUserIds.includes(requestedUserId)) {
+        return res.status(403).json({ success: false, error: "You can only rename your own passkeys." });
+      }
+
+      const validated = sanitizePasskeyDeviceName(req.body?.deviceName);
+      if (!validated.valid) {
+        return res.status(400).json({ success: false, error: validated.error || "Invalid passkey name." });
+      }
+
+      const allCreds = loadPasskeyCredentials();
+      const localMatch = allCreds.find((c) => c.id === id);
+      if (localMatch && !actor.allowedUserIds.includes(localMatch.userId)) {
+        return res.status(403).json({ success: false, error: "You can only rename your own passkeys." });
+      }
+
+      const ownerUserId = localMatch?.userId || requestedUserId;
+      const cloudCreds = await loadUserPasskeysFromCloud(ownerUserId);
+      const userCredMap = new Map<string, PasskeyRecord>();
+      for (const c of [...cloudCreds, ...allCreds.filter((x) => x.userId === ownerUserId)]) {
+        userCredMap.set(c.id, c);
+      }
+
+      const targetCred = userCredMap.get(id);
+      if (!targetCred) {
+        return res.status(404).json({ success: false, error: "Passkey not found." });
+      }
+
+      const updatedCred: PasskeyRecord = {
+        ...targetCred,
+        deviceName: validated.name
+      };
+      userCredMap.set(id, updatedCred);
+
+      const nextAll = [...allCreds.filter((c) => c.id !== id), updatedCred];
+      savePasskeyCredentials(nextAll);
+      await persistUserPasskeysToCloud(ownerUserId, Array.from(userCredMap.values()));
+
+      return res.json({
+        success: true,
+        message: "Passkey name updated.",
+        credential: {
+          id: updatedCred.id,
+          deviceName: updatedCred.deviceName,
+          createdAt: updatedCred.createdAt,
+          lastUsedAt: updatedCred.lastUsedAt
+        }
+      });
+    } catch (err: any) {
+      console.error("[Passkey Rename Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Failed to rename passkey." });
+    }
   });
 
   // Phone Auth Gateway Status Endpoint (Firebase Phone Auth Only)

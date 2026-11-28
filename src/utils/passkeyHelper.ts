@@ -380,3 +380,38 @@ export function formatPasskeyError(
     isCancelled: false,
   };
 }
+
+export const MAX_PASSKEY_NAME_LENGTH = 60;
+
+export interface SanitizedPasskeyNameResult {
+  valid: boolean;
+  name: string;
+  error?: string;
+}
+
+/**
+ * Validates and normalizes a user-supplied custom passkey name for both client and server.
+ * Strips control characters, collapses repeated whitespace, and enforces 1..60 character bounds.
+ */
+export function sanitizePasskeyDeviceName(raw: unknown): SanitizedPasskeyNameResult {
+  if (typeof raw !== 'string') {
+    return { valid: false, name: '', error: 'Please enter a valid passkey name.' };
+  }
+  const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) {
+    return { valid: false, name: '', error: 'Passkey name cannot be empty.' };
+  }
+  if (cleaned.length > MAX_PASSKEY_NAME_LENGTH) {
+    return {
+      valid: false,
+      name: cleaned.slice(0, MAX_PASSKEY_NAME_LENGTH),
+      error: `Passkey name must be ${MAX_PASSKEY_NAME_LENGTH} characters or fewer.`,
+    };
+  }
+  return { valid: true, name: cleaned };
+}
+
