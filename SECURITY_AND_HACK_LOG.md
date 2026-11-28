@@ -134,5 +134,5 @@
 - **Attack Vector**: 1) Running `npm install` without `--ignore-scripts` in container builds executes third-party lifecycle hooks and breaks when host-only scripts (`scripts/patch-capacitor-android.mjs`) are not yet present in the layer; 2) Requiring `devDependencies` (`vite`) at module load time in `server.ts` forces production images to install dev toolchains or crash on startup in `--omit=dev` Cloud Run containers.
 - **Defense**:
   1. Both `Dockerfile` stages install dependencies with `--ignore-scripts` and gracefully support builds with or without `package-lock.json` (`COPY package.json package-lock.json* ./`).
-  2. Guarded `package.json` `postinstall` with `existsSync('scripts/patch-capacitor-android.mjs')` so container/CI installs before source copy exit cleanly without hiding real script errors when the file exists.
+  2. Removed the `postinstall` hook from `package.json` entirely (keeping Android patching scoped to `patch:android`, `cap:sync`, `cap:build`, and Android Gradle `preBuild`) so container and `bun`/`npm` installs run with zero lifecycle script execution or `stderr` output.
   3. Lazy-loaded `vite` via `await import("vite")` strictly inside `if (!isProduction)` in `server.ts` so the production Cloud Run container runs cleanly with `--omit=dev`.

@@ -6,7 +6,7 @@
 
 ## Multi-Stage Production Build
 - **Dockerfile Install Strategy**: Copies `package.json package-lock.json* ./` and runs `npm ci --ignore-scripts` when `package-lock.json` is present or `npm install --no-audit --no-fund --ignore-scripts` when absent (and `--omit=dev` in the production `runner` stage).
-- **Postinstall Guard**: `package.json` `postinstall` checks `existsSync('scripts/patch-capacitor-android.mjs')` before running the Android-only Capacitor patch, so Docker/Cloud Build layers never fail before `COPY . .`.
+- **Zero `postinstall` Overhead**: Android Capacitor patching (`scripts/patch-capacitor-android.mjs`) runs exclusively via `npm run patch:android`, `cap:sync`, `cap:build`, and Android Gradle `preBuild`—never during container or AI Studio `npm`/`bun` installs.
 - **Production Bundle Hygiene**: `server.ts` lazy-loads `vite` via `await import("vite")` strictly inside `if (!isProduction)` so `node dist/server.cjs` boots cleanly in the `--omit=dev` Cloud Run image without `devDependencies`.
 - **Build Command**: `npm run build`
   - Runs `vite build` to compile the React SPA into `/dist`.
