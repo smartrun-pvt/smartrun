@@ -129,3 +129,10 @@
   1. Disabled `X-Powered-By` globally via `app.disable("x-powered-by")` and placed HTTP security hardening headers and URL/bot firewall middleware BEFORE `express.json()` and `express.urlencoded()`.
   2. Added `classifyExpressError` (`src/utils/httpErrorHelper.ts`) so client body-parser, decompression (`Z_DATA_ERROR`), charset, size-limit, and URI errors return clean 4xx status codes (`400`/`404`/`413`/`415`) without triggering false-positive HTTP 500 server error logs.
   3. Replaced recursive `sanitizeObject` with iterative, depth- and node-capped `sanitizePrototypePollution` (`WeakSet` cycle guard) to prevent stack-overflow DoS.
+
+## Threat 20: Container Build Supply-Chain Lifecycle Script Execution & Production `devDependencies` Exposure
+- **Attack Vector**: 1) Running `npm install` without `--ignore-scripts` in container builds executes third-party lifecycle hooks and breaks when host-only scripts (`scripts/patch-capacitor-android.mjs`) are not yet present in the layer; 2) Requiring `devDependencies` (`vite`) at module load time in `server.ts` forces production images to install dev toolchains or crash on startup in `--omit=dev` Cloud Run containers.
+- **Defense**:
+  1. Both `Dockerfile` stages install dependencies with `--ignore-scripts` and gracefully support builds with or without `package-lock.json` (`COPY package.json package-lock.json* ./`).
+  2. Guarded `package.json` `postinstall` with `existsSync('scripts/patch-capacitor-android.mjs')` so container/CI installs before source copy exit cleanly without hiding real script errors when the file exists.
+  3. Lazy-loaded `vite` via `await import("vite")` strictly inside `if (!isProduction)` in `server.ts` so the production Cloud Run container runs cleanly with `--omit=dev`.

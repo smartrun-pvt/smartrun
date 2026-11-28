@@ -11,7 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "vitest run && node --import tsx --test src/utils/*.node.test.ts",
-    "postinstall": "node scripts/patch-capacitor-android.mjs",
+    "postinstall": "node -e \"import('node:fs').then(({existsSync})=>existsSync('scripts/patch-capacitor-android.mjs')?import('./scripts/patch-capacitor-android.mjs'):undefined).catch((err)=>{console.error(err);process.exit(1);})\"",
     "cap:sync": "node scripts/patch-capacitor-android.mjs && cap sync && rm -f android/app/src/main/assets/public/server.cjs android/app/src/main/assets/public/server.cjs.map",
     "cap:build": "vite build && node scripts/patch-capacitor-android.mjs && cap sync && rm -f android/app/src/main/assets/public/server.cjs android/app/src/main/assets/public/server.cjs.map",
     "android:open": "cap open android",

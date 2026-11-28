@@ -3,17 +3,22 @@ FROM node:22-alpine AS builder
 
 WORKDIR /app
 
-# Copy dependency manifests (package-lock.json required for deterministic npm ci)
-COPY package.json package-lock.json ./
+# Copy dependency manifests (supports both lockfile and lockfile-less builds)
+COPY package.json package-lock.json* ./
 
-# Install dependencies deterministically without running lifecycle/postinstall scripts
-RUN npm ci --ignore-scripts
+# Install dependencies without running lifecycle/postinstall scripts
+# (scripts/patch-capacitor-android.mjs only patches Android Java sources and is not needed for Cloud Run)
+RUN if [ -f package-lock.json ]; then \
+      npm ci --ignore-scripts; \
+    else \
+      npm install --no-audit --no-fund --ignore-scripts; \
+    fi
 
 # Copy source files
 COPY . .
 
-# Note: scripts/patch-capacitor-android.mjs only patches Android Java sources under
-# node_modules/@capacitor* and is not needed for the web/Cloud Run Node.js build.
+# Ensure runtime asset/data directories exist before multi-stage COPY
+RUN mkdir -p /app/public /app/data
 
 # Build Vite client and bundle server.ts -> dist/server.cjs
 RUN npm run build
@@ -26,18 +31,22 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080
 
-# Copy package manifests including lockfile for deterministic production install
-COPY package.json package-lock.json ./
+# Copy package manifests
+COPY package.json package-lock.json* ./
 
 # Install only production dependencies without running lifecycle/postinstall scripts
-RUN npm ci --omit=dev --ignore-scripts
+RUN if [ -f package-lock.json ]; then \
+      npm ci --omit=dev --ignore-scripts; \
+    else \
+      npm install --omit=dev --no-audit --no-fund --ignore-scripts; \
+    fi
 
 # Copy built distribution bundle from builder stage
 COPY --from=builder /app/dist ./dist
 # Copy public assets, configurations and data files
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/data ./data
-COPY --from=builder /app/firebase-applet-config.json* ./
+COPY --from=builder /app/package.json /app/firebase-applet-config.json* ./
 
 # Expose port (Google Cloud Run dynamically routes to PORT, default 8080)
 EXPOSE 8080

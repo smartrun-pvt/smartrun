@@ -5,9 +5,12 @@
 - **Port**: Dynamically reads `process.env.PORT || 8080` (runs on `3000` in AI Studio dev environment, `8080` on Cloud Run).
 
 ## Multi-Stage Production Build
+- **Dockerfile Install Strategy**: Copies `package.json package-lock.json* ./` and runs `npm ci --ignore-scripts` when `package-lock.json` is present or `npm install --no-audit --no-fund --ignore-scripts` when absent (and `--omit=dev` in the production `runner` stage).
+- **Postinstall Guard**: `package.json` `postinstall` checks `existsSync('scripts/patch-capacitor-android.mjs')` before running the Android-only Capacitor patch, so Docker/Cloud Build layers never fail before `COPY . .`.
+- **Production Bundle Hygiene**: `server.ts` lazy-loads `vite` via `await import("vite")` strictly inside `if (!isProduction)` so `node dist/server.cjs` boots cleanly in the `--omit=dev` Cloud Run image without `devDependencies`.
 - **Build Command**: `npm run build`
   - Runs `vite build` to compile the React SPA into `/dist`.
-  - Runs `esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs`.
+  - Runs `esbuild server.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist/server.cjs`.
 - **Start Command**: `npm start` -> `node dist/server.cjs`.
 
 ## Health Check
