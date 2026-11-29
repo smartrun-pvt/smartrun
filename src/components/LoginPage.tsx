@@ -16,7 +16,8 @@ import {
   ShieldCheck,
   Fingerprint,
   Loader2,
-  RefreshCw
+  RefreshCw,
+  X
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import {
@@ -205,6 +206,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
   // Terms agreed: Default is true (YES)
   const [termsAgreed, setTermsAgreed] = useState<boolean>(() => isTermsAgreedSaved());
 
+  const primaryInputRef = useRef<HTMLInputElement>(null);
   const secondInputRef = useRef<HTMLInputElement>(null);
   const identifierRef = useRef(identifier);
   identifierRef.current = identifier;
@@ -259,13 +261,16 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     return () => clearInterval(interval);
   }, [otpCooldown]);
 
-  // Track real phone soft keyboard viewport shrink so:
+  // Track real phone soft keyboard via visualViewport so:
   // - On Web (desktop or mobile preview without a physical keyboard), Google/Passkey/Agree always stay visible.
-  // - On a real phone when the soft keyboard opens, ONLY the white card shifts so Sign In sits above the
-  //   keyboard while Google/Passkey/Agree rest physically underneath the keyboard (never removed on web).
+  // - On a real phone (Android adjustResize, SwiftKey/Chrome overlay, or iOS Safari), the mobile login wrapper
+  //   pins 1-to-1 to [visualViewport.offsetTop .. offsetTop + visibleHeight] so the white card sits FLUSH on
+  //   top of the keyboard (zero yellow gap) and the typing input never jumps off-screen above the status bar.
   const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
-  const [cardTranslateY, setCardTranslateY] = useState(0);
-  const [tuckedExtrasHeight, setTuckedExtrasHeight] = useState(0);
+  const [containerTopPx, setContainerTopPx] = useState(0);
+  const [containerHeightPx, setContainerHeightPx] = useState<number | null>(null);
+  const [cardMaxHeightPx, setCardMaxHeightPx] = useState<number | null>(null);
+  const [collapseExtras, setCollapseExtras] = useState(false);
   const loginCardRef = useRef<HTMLDivElement>(null);
   const primaryFormRef = useRef<HTMLFormElement>(null);
   const extrasContainerRef = useRef<HTMLDivElement>(null);
@@ -280,19 +285,55 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
   const isInputFocusedRef = useRef(false);
   const hadViewportShrinkRef = useRef(false);
 
-  const measureExtrasTuckHeight = () => {
-    const cardEl = loginCardRef.current;
-    const formEl = primaryFormRef.current;
-    const extrasEl = extrasContainerRef.current;
-    if (!cardEl || !formEl || !extrasEl || authStepRef.current !== 'primary') {
-      return 0;
+  const handleDismissKeyboard = () => {
+    if (typeof document === 'undefined') return;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && typeof activeEl.blur === 'function') {
+      activeEl.blur();
     }
-    const formRect = formEl.getBoundingClientRect();
-    const extrasRect = extrasEl.getBoundingClientRect();
-    const cardPadBottom = parseFloat(window.getComputedStyle(cardEl).paddingBottom) || 24;
-    // Exact distance from 16px below the Sign In button to the bottom of the extras + card padding.
-    // Using formRect & extrasRect is invariant under translateY and immune to card max-height clamping.
-    return Math.max(0, Math.round(extrasRect.bottom - formRect.bottom + cardPadBottom - 16));
+  };
+
+  const handleInputFocusScroll = (target: HTMLElement | null) => {
+    isInputFocusedRef.current = true;
+    if (typeof window === 'undefined') return;
+    if (window.innerWidth < 640 && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, 0);
+    }
+    const scrollTargetIntoView = () => {
+      target?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(scrollTargetIntoView);
+    } else {
+      scrollTargetIntoView();
+    }
+  };
+
+  const handleInputBlurTrack = () => {
+    setTimeout(() => {
+      if (document.activeElement?.tagName !== 'INPUT') {
+        isInputFocusedRef.current = false;
+      }
+    }, 200);
+  };
+
+  const handleClearIdentifier = () => {
+    clearSlowSendTimer();
+    cancelScheduledAutoVerify();
+    stopNativeSmsOtpAutofill();
+    clearPendingPhoneOtpSession();
+    resetRecaptchaVerifier();
+    setIdentifier('');
+    setPassword('');
+    setOtpSent(false);
+    setIsWaitingOtp(false);
+    setShowSecondField(false);
+    setOtpCode('');
+    setSentToPhone('');
+    setCaptchaMode('invisible');
+    setOtpCooldown(0);
+    resetMessages();
+    primaryInputRef.current?.focus();
   };
 
   useEffect(() => {
@@ -314,6 +355,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       const width = window.innerWidth;
       const innerH = window.innerHeight;
       const vvH = window.visualViewport?.height ?? innerH;
+      const vvOffsetTop = window.visualViewport?.offsetTop ?? 0;
       const currentHeight = Math.min(innerH, vvH);
 
       // Reset baseline on orientation change
@@ -330,16 +372,19 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         viewportWidth: width,
         windowInnerHeight: innerH,
         visualViewportHeight: vvH,
+        visualViewportOffsetTop: vvOffsetTop,
         baselineHeight: baseline,
-        extrasHeight: measureExtrasTuckHeight(),
+        extrasHeight: 0,
         authStep: authStepRef.current,
       });
 
       if (layout.isRealPhoneKeyboardOpen) {
         hadViewportShrinkRef.current = true;
         setIsKeyboardOpen(true);
-        setCardTranslateY(layout.cardTranslateY);
-        setTuckedExtrasHeight(layout.tuckedExtrasHeight);
+        setContainerTopPx(layout.containerTopPx);
+        setContainerHeightPx(layout.containerHeightPx);
+        setCardMaxHeightPx(layout.cardMaxHeightPx);
+        setCollapseExtras(layout.collapseExtras);
         return;
       }
 
@@ -348,8 +393,10 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         isInputFocusedRef.current = false;
       }
       setIsKeyboardOpen(false);
-      setCardTranslateY(0);
-      setTuckedExtrasHeight(0);
+      setContainerTopPx(0);
+      setContainerHeightPx(null);
+      setCardMaxHeightPx(null);
+      setCollapseExtras(false);
     };
 
     checkViewport();
@@ -1701,8 +1748,10 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       } catch {}
       isInputFocusedRef.current = false;
       setIsKeyboardOpen(false);
-      setCardTranslateY(0);
-      setTuckedExtrasHeight(0);
+      setContainerTopPx(0);
+      setContainerHeightPx(null);
+      setCardMaxHeightPx(null);
+      setCollapseExtras(false);
       setError('Please agree to the Privacy Policy and Terms of Service of SmartRun to continue.');
       return;
     }
@@ -1810,13 +1859,18 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     );
   }
 
-  const mobileCardStyle: React.CSSProperties | undefined =
-    cardTranslateY !== 0 || tuckedExtrasHeight > 0
+  const mobileViewportWrapperStyle: React.CSSProperties | undefined =
+    containerHeightPx !== null
       ? {
-          ...(cardTranslateY !== 0 ? { transform: `translateY(${cardTranslateY}px)` } : {}),
-          ...(tuckedExtrasHeight > 0
-            ? { maxHeight: `calc(100dvh - 172px + ${tuckedExtrasHeight}px)` }
-            : {}),
+          top: `${containerTopPx}px`,
+          height: `${containerHeightPx}px`,
+        }
+      : undefined;
+
+  const mobileCardStyle: React.CSSProperties | undefined =
+    cardMaxHeightPx !== null
+      ? {
+          maxHeight: `${cardMaxHeightPx}px`,
         }
       : undefined;
 
@@ -1824,7 +1878,8 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     <div
       data-android-app={isAndroidApp ? 'true' : 'false'}
       data-keyboard-open={isKeyboardOpen ? 'true' : 'false'}
-      className="h-[100dvh] sm:h-auto sm:min-h-[100dvh] bg-[#ffcc00] sm:bg-[linear-gradient(135deg,#ffcc00_0%,#ffcc00_50%,#f8fafc_50%,#f8fafc_100%)] flex flex-col items-center justify-end sm:justify-start relative overflow-hidden sm:overflow-x-hidden sm:overflow-y-auto overscroll-none sm:overscroll-contain"
+      style={mobileViewportWrapperStyle}
+      className="fixed inset-x-0 top-0 h-[100dvh] sm:static sm:inset-auto sm:h-auto sm:min-h-[100dvh] bg-[#ffcc00] sm:bg-[linear-gradient(135deg,#ffcc00_0%,#ffcc00_50%,#f8fafc_50%,#f8fafc_100%)] flex flex-col items-center justify-end sm:justify-start sm:relative overflow-hidden sm:overflow-x-hidden sm:overflow-y-auto overscroll-none sm:overscroll-contain"
     >
       <SEOHead
         title="Sign In / Register | SmartRun Express Electricals"
@@ -1832,9 +1887,9 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         keywords="smartrun login, smartrun signup, electrical depot account, mobile otp login"
       />
 
-      {/* Fixed Top Back Navigation Button - Tailless Liquid Glass Chevron clearing status bar */}
+      {/* Top Back Navigation Button - Pinned inside visualViewport wrapper on mobile so it never pans off-screen */}
       <div
-        className={`fixed z-40 login-safe-top-anchor ${
+        className={`absolute sm:fixed z-40 login-safe-top-anchor ${
           isNativeApp ? 'login-safe-top-native' : ''
         }`}
       >
@@ -1859,15 +1914,28 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         </button>
       </div>
 
-      {/* Hero Section Background: Fixed on mobile so only the white card moves up/down while SmartRun stays visible */}
-      <LoginHeroBanner isKeyboardOpen={isKeyboardOpen} isAndroidApp={isAndroidApp} />
+      {/* Hero Section Background: Anchored inside visualViewport wrapper; tap yellow backdrop to dismiss keyboard */}
+      <LoginHeroBanner
+        isKeyboardOpen={isKeyboardOpen}
+        isAndroidApp={isAndroidApp}
+        onBackdropTap={handleDismissKeyboard}
+      />
 
-      {/* Main Login Container: Only this card moves up/down over the fixed hero background on mobile */}
+      {/* Main Login Bottom-Sheet Card: Hugs the top of the phone keyboard with zero gap and keeps inputs visible */}
       <div
         ref={loginCardRef}
         style={mobileCardStyle}
-        className="relative z-10 mt-auto sm:mt-[-20px] w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] flex-none flex flex-col justify-start bg-white rounded-t-[28px] sm:rounded-[28px] mb-0 sm:mb-6 xl:mb-8 border-t sm:border border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] sm:shadow-[0_14px_40px_-12px_rgba(15,23,42,0.14)] px-6 sm:px-7 xl:px-8 max-h-[calc(100dvh-172px)] sm:max-h-none overflow-y-auto sm:overflow-visible transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform space-y-3 sm:space-y-3.5 xl:space-y-4 pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)] sm:py-6 xl:py-7"
+        className={`relative z-10 mt-auto sm:mt-[-20px] w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] flex-none flex flex-col justify-start bg-white rounded-t-[28px] sm:rounded-[28px] mb-0 sm:mb-6 xl:mb-8 border-t sm:border border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] sm:shadow-[0_14px_40px_-12px_rgba(15,23,42,0.14)] px-6 sm:px-7 xl:px-8 max-h-[calc(100dvh-148px)] sm:max-h-none overflow-y-auto sm:overflow-visible space-y-3 sm:space-y-3.5 xl:space-y-4 sm:py-6 xl:py-7 ${
+          isKeyboardOpen
+            ? 'pt-3.5 pb-4'
+            : 'pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)]'
+        }`}
       >
+        {/* Subtle native bottom-sheet handle bar on mobile */}
+        <div
+          aria-hidden="true"
+          className="w-10 h-1 rounded-full bg-slate-200/90 mx-auto -mt-1 mb-0.5 sm:hidden shrink-0"
+        />
 
         {/* Onboarding Subtitle */}
         {(authStep === 'onboarding_phone' || authStep === 'onboarding_email') && (
@@ -1912,29 +1980,29 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 </label>
                 <div className="flex items-center border-b border-slate-300 focus-within:border-slate-800 transition-colors pb-1">
                   {isPhone ? (
-                    <Phone className="w-5 h-5 text-slate-400 shrink-0 mr-2.5" />
+                    <Phone className="w-5 h-5 text-slate-400 shrink-0 mr-2" />
                   ) : (
                     <Mail className="w-5 h-5 text-slate-400 shrink-0 mr-2.5" />
                   )}
+                  {isPhone && !identifier.trim().startsWith('+91') && (
+                    <span className="text-sm font-bold text-slate-700 mr-2 pr-2 border-r border-slate-200 select-none shrink-0">
+                      +91
+                    </span>
+                  )}
                   <input
+                    ref={primaryInputRef}
+                    id="login-identifier-input"
                     type={isPhone ? 'tel' : 'text'}
                     autoComplete={
                       isPhone
                         ? (isNativeApp ? 'tel' : 'tel webauthn')
                         : (isNativeApp ? 'username' : 'username webauthn')
                     }
+                    enterKeyHint={showSecondField ? 'done' : isPhone ? 'send' : 'next'}
                     placeholder="10-digit mobile number or email"
                     value={identifier}
-                    onFocus={() => {
-                      isInputFocusedRef.current = true;
-                    }}
-                    onBlur={() => {
-                      setTimeout(() => {
-                        if (document.activeElement?.tagName !== 'INPUT') {
-                          isInputFocusedRef.current = false;
-                        }
-                      }, 200);
-                    }}
+                    onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                    onBlur={handleInputBlurTrack}
                     onChange={(e) => {
                       let val = e.target.value;
                       if (!val.includes('@')) {
@@ -1971,9 +2039,19 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                         setShowSecondField(true);
                       }
                     }}
-                    className="w-full bg-transparent py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                    className="w-full bg-transparent py-2 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
                     required
                   />
+                  {identifier.length > 0 && !isAnyLoading && (
+                    <button
+                      type="button"
+                      onClick={handleClearIdentifier}
+                      aria-label="Clear mobile number or email"
+                      className="p-1.5 -mr-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-full transition-colors cursor-pointer shrink-0 touch-manipulation"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -2046,16 +2124,8 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                         pattern="[0-9]*"
                         placeholder="Enter 6-digit OTP"
                         value={otpCode}
-                        onFocus={() => {
-                          isInputFocusedRef.current = true;
-                        }}
-                        onBlur={() => {
-                          setTimeout(() => {
-                            if (document.activeElement?.tagName !== 'INPUT') {
-                              isInputFocusedRef.current = false;
-                            }
-                          }, 200);
-                        }}
+                        onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                        onBlur={handleInputBlurTrack}
                         onPaste={(e) => {
                           const pasted = e.clipboardData?.getData('text') || '';
                           if (!pasted) return;
@@ -2077,7 +2147,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                             cancelScheduledAutoVerify();
                           }
                         }}
-                        className="w-full bg-transparent py-2 text-sm font-semibold tracking-widest text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                        className="w-full bg-transparent py-2 text-base sm:text-sm font-semibold tracking-widest text-slate-900 placeholder:text-slate-400 focus:outline-none"
                         required={showSecondField && isPhone}
                       />
                       {otpCode.length > 0 && (
@@ -2139,18 +2209,11 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                         type={showPassword ? 'text' : 'password'}
                         placeholder="••••••••"
                         value={password}
-                        onFocus={() => {
-                          isInputFocusedRef.current = true;
-                        }}
-                        onBlur={() => {
-                          setTimeout(() => {
-                            if (document.activeElement?.tagName !== 'INPUT') {
-                              isInputFocusedRef.current = false;
-                            }
-                          }, 200);
-                        }}
+                        enterKeyHint="done"
+                        onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                        onBlur={handleInputBlurTrack}
                         onChange={(e) => setPassword(e.target.value)}
-                        className="w-full bg-transparent py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                        className="w-full bg-transparent py-2 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
                         required={showSecondField && !isPhone}
                       />
                       <button
@@ -2327,8 +2390,12 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
               </button>
             </form>
 
-            {/* Always rendered in DOM: always shown on Web, and tucked physically under the phone keyboard on mobile */}
-            <div ref={extrasContainerRef} data-login-keyboard-extras="true">
+            {/* Always visible on Desktop and Mobile closed keyboard; collapses while real phone keyboard is open on primary step */}
+            <div
+              ref={extrasContainerRef}
+              data-login-keyboard-extras="true"
+              className={collapseExtras ? 'hidden sm:block' : 'block'}
+            >
                 {/* DIVIDER: "Or continue with" in middle with compact small lines on both sides */}
                 <div className="flex items-center justify-center my-2 gap-2.5">
                   <div className="w-10 sm:w-14 h-[1px] bg-slate-200" />
@@ -2464,10 +2531,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 <User className="w-5 h-5 text-slate-400 shrink-0 mr-2.5" />
                 <input
                   type="text"
+                  enterKeyHint="next"
                   placeholder="Enter your full name"
                   value={onboardingName}
+                  onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                  onBlur={handleInputBlurTrack}
                   onChange={(e) => setOnboardingName(e.target.value)}
-                  className="w-full bg-transparent py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  className="w-full bg-transparent py-2 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
                   required
                   autoFocus
                 />
@@ -2483,10 +2553,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 <Mail className="w-5 h-5 text-slate-400 shrink-0 mr-2.5" />
                 <input
                   type="email"
+                  enterKeyHint="done"
                   placeholder="your@email.com (optional)"
                   value={onboardingEmail}
+                  onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                  onBlur={handleInputBlurTrack}
                   onChange={(e) => setOnboardingEmail(e.target.value)}
-                  className="w-full bg-transparent py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  className="w-full bg-transparent py-2 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
                 />
               </div>
             </div>
@@ -2535,10 +2608,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 <User className="w-5 h-5 text-slate-400 shrink-0 mr-2.5" />
                 <input
                   type="text"
+                  enterKeyHint="next"
                   placeholder="Enter your full name"
                   value={onboardingEmailName}
+                  onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                  onBlur={handleInputBlurTrack}
                   onChange={(e) => setOnboardingEmailName(e.target.value)}
-                  className="w-full bg-transparent py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  className="w-full bg-transparent py-2 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
                   required
                   autoFocus
                 />
@@ -2555,14 +2631,17 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 <span className="text-sm font-semibold text-slate-600 mr-2">+91</span>
                 <input
                   type="tel"
+                  enterKeyHint="next"
                   placeholder="10-digit mobile number"
                   value={onboardingEmailPhone}
+                  onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                  onBlur={handleInputBlurTrack}
                   onChange={(e) => {
                     const digits = e.target.value.replace(/\D/g, '').slice(0, 10);
                     setOnboardingEmailPhone(digits);
                   }}
                   maxLength={10}
-                  className="w-full bg-transparent py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  className="w-full bg-transparent py-2 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
                   required
                 />
               </div>
@@ -2577,11 +2656,14 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 <Lock className="w-5 h-5 text-slate-400 shrink-0 mr-2.5" />
                 <input
                   type={showOnboardingEmailPw ? 'text' : 'password'}
+                  enterKeyHint="done"
                   placeholder="••••••••"
                   value={onboardingEmailPw}
+                  onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                  onBlur={handleInputBlurTrack}
                   onChange={(e) => setOnboardingEmailPw(e.target.value)}
                   minLength={6}
-                  className="w-full bg-transparent py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  className="w-full bg-transparent py-2 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
                   required
                 />
                 <button
@@ -2630,10 +2712,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 <Mail className="w-5 h-5 text-slate-400 shrink-0 mr-2.5" />
                 <input
                   type="email"
+                  enterKeyHint="send"
                   placeholder="your@email.com"
                   value={forgotEmail}
+                  onFocus={(e) => handleInputFocusScroll(e.currentTarget)}
+                  onBlur={handleInputBlurTrack}
                   onChange={(e) => setForgotEmail(e.target.value)}
-                  className="w-full bg-transparent py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  className="w-full bg-transparent py-2 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
                   required
                   autoFocus
                 />

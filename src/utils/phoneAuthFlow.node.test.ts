@@ -621,50 +621,110 @@ test('detectMobileKeyboardOpen handles Android WebView adjustResize and shouldHi
       viewportWidth: 390,
       windowInnerHeight: 844,
       visualViewportHeight: 844,
+      visualViewportOffsetTop: 0,
       baselineHeight: 844,
       extrasHeight: 152,
       authStep: 'primary',
     }),
-    { isRealPhoneKeyboardOpen: false, cardTranslateY: 0, tuckedExtrasHeight: 0 }
+    {
+      isRealPhoneKeyboardOpen: false,
+      cardTranslateY: 0,
+      tuckedExtrasHeight: 0,
+      containerTopPx: 0,
+      containerHeightPx: null,
+      cardMaxHeightPx: null,
+      collapseExtras: false,
+    }
   );
 
-  // Real phone adjustResize keyboard: shifts bottom extras down beneath the keyboard edge
+  // Real phone adjustResize keyboard: pins container to 480px, never applies translateY, caps card below status bar, collapses extras
   assert.deepEqual(
     computeMobileCardKeyboardLayout({
       viewportWidth: 390,
       windowInnerHeight: 480,
       visualViewportHeight: 480,
+      visualViewportOffsetTop: 0,
       baselineHeight: 844,
       extrasHeight: 152,
       authStep: 'primary',
     }),
-    { isRealPhoneKeyboardOpen: true, cardTranslateY: 152, tuckedExtrasHeight: 152 }
+    {
+      isRealPhoneKeyboardOpen: true,
+      cardTranslateY: 0,
+      tuckedExtrasHeight: 0,
+      containerTopPx: 0,
+      containerHeightPx: 480,
+      cardMaxHeightPx: 396,
+      collapseExtras: true,
+    }
   );
 
-  // Real phone overlay keyboard: lifts card only enough to place Sign In above keyboard, tucking extras under it
+  // Real phone overlay keyboard with OS visualViewport pan (e.g. Android SwiftKey / iOS Safari):
+  // pins container directly to [offsetTop .. offsetTop + 480] with ZERO negative translateY double-shift
   assert.deepEqual(
     computeMobileCardKeyboardLayout({
       viewportWidth: 390,
       windowInnerHeight: 844,
       visualViewportHeight: 480,
+      visualViewportOffsetTop: 120,
       baselineHeight: 844,
       extrasHeight: 152,
       authStep: 'primary',
     }),
-    { isRealPhoneKeyboardOpen: true, cardTranslateY: -212, tuckedExtrasHeight: 152 }
+    {
+      isRealPhoneKeyboardOpen: true,
+      cardTranslateY: 0,
+      tuckedExtrasHeight: 0,
+      containerTopPx: 120,
+      containerHeightPx: 480,
+      cardMaxHeightPx: 396,
+      collapseExtras: true,
+    }
   );
 
-  // Desktop (>= 640px): always 0 shift
+  // Onboarding/forgot steps keep full form scrollable inside capped viewport without collapsing extras
+  assert.deepEqual(
+    computeMobileCardKeyboardLayout({
+      viewportWidth: 390,
+      windowInnerHeight: 480,
+      visualViewportHeight: 480,
+      visualViewportOffsetTop: 0,
+      baselineHeight: 844,
+      extrasHeight: 152,
+      authStep: 'onboarding_phone',
+    }),
+    {
+      isRealPhoneKeyboardOpen: true,
+      cardTranslateY: 0,
+      tuckedExtrasHeight: 0,
+      containerTopPx: 0,
+      containerHeightPx: 480,
+      cardMaxHeightPx: 396,
+      collapseExtras: false,
+    }
+  );
+
+  // Desktop (>= 640px): always 0 shift and null overrides
   assert.deepEqual(
     computeMobileCardKeyboardLayout({
       viewportWidth: 1280,
       windowInnerHeight: 500,
       visualViewportHeight: 500,
+      visualViewportOffsetTop: 0,
       baselineHeight: 800,
       extrasHeight: 152,
       authStep: 'primary',
     }),
-    { isRealPhoneKeyboardOpen: false, cardTranslateY: 0, tuckedExtrasHeight: 0 }
+    {
+      isRealPhoneKeyboardOpen: false,
+      cardTranslateY: 0,
+      tuckedExtrasHeight: 0,
+      containerTopPx: 0,
+      containerHeightPx: null,
+      cardMaxHeightPx: null,
+      collapseExtras: false,
+    }
   );
 });
+
 

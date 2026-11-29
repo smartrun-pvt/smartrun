@@ -111,6 +111,7 @@ import {
 } from './services/supabaseService';
 import { sendLoginNotificationEmail } from './services/securityNotificationService';
 import { useVersionCheck } from './hooks/useVersionCheck';
+import { NativeAppUpdateBanner } from './components/NativeAppUpdateBanner';
 import { useEdgeSwipeBack } from './hooks/useEdgeSwipeBack';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
@@ -2663,6 +2664,9 @@ export default function App() {
           onClick={handleOpenLiveOrder}
         />
       )}
+
+      {/* Native Android Google Play Flexible In-App Update Progress & One-Tap Restart Snackbar */}
+      <NativeAppUpdateBanner />
 
     </div>
     </MotionConfig>

@@ -60,6 +60,8 @@
 -keep class androidx.credentials.** { *; }
 -keep class com.google.android.gms.fido.** { *; }
 -keep class com.google.android.gms.auth.blockstore.** { *; }
+-keep class com.google.android.play.core.appupdate.** { *; }
+-keep class com.google.android.play.core.install.** { *; }
 -keepclassmembers class * implements android.os.Parcelable {
     public static final ** CREATOR;
 }

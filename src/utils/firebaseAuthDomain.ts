@@ -692,31 +692,50 @@ export function computeMobileKeyboardInset(params: {
 
 export interface MobileCardKeyboardLayout {
   isRealPhoneKeyboardOpen: boolean;
-  /** Positive px shifts the card down under an adjustResize keyboard edge;
-   *  negative px lifts the card above an overlay keyboard while tucking extras under it. */
+  /** Always 0 now that the mobile login wrapper pins directly to visualViewport height/offsetTop */
   cardTranslateY: number;
-  /** Additional max-height allowance (px) when bottom extras sit tucked below the keyboard edge */
+  /** Additional max-height allowance (px) — 0 when using direct visualViewport sizing */
   tuckedExtrasHeight: number;
+  /** Exact visualViewport top offset (px) to counter OS browser viewport panning on overlay keyboards */
+  containerTopPx: number;
+  /** Exact visible height (px) above the keyboard when open on mobile (< 640px), or null when closed/desktop */
+  containerHeightPx: number | null;
+  /** Strict card max-height (px) guaranteeing the card never pushes inputs under the status bar */
+  cardMaxHeightPx: number | null;
+  /** Collapses Google/Passkey/Terms while the real phone keyboard is actively open on primary step */
+  collapseExtras: boolean;
 }
 
 /**
- * Computes mobile login card positioning so:
+ * Computes mobile login container & card positioning using visualViewport directly
+ * (never negative CSS translateY) so:
  * - On Web (desktop or mobile preview where no physical soft keyboard shrinks the viewport),
- *   Google, Passkey, and the Terms agreement line are ALWAYS visible on screen (0px shift).
- * - On a real phone when the soft keyboard opens (actual viewport shrink >= 120px or < 82% baseline),
- *   the card stays anchored so the Sign In button sits cleanly above the keyboard while the
- *   Google, Passkey, and Agree section rests physically tucked beneath the keyboard edge.
+ *   Google, Passkey, and the Terms agreement line are ALWAYS visible on screen.
+ * - On a real phone (both Android adjustResize and overlay keyboards like SwiftKey / iOS Safari),
+ *   the login container pins 1-to-1 to `[offsetTop .. offsetTop + visibleHeight]`:
+ *   - Bottom of white card sits FLUSH against the top edge of the keyboard (zero yellow gap).
+ *   - Top of white card is capped below the status bar + compact SmartRun brand (typing box never leaves screen).
+ *   - Secondary buttons (Google, Passkey, Terms) collapse while typing on primary step and reappear on keyboard close.
  */
 export function computeMobileCardKeyboardLayout(params: {
   viewportWidth: number;
   windowInnerHeight: number;
   visualViewportHeight?: number | null;
+  visualViewportOffsetTop?: number | null;
   baselineHeight: number;
   extrasHeight: number;
   authStep: string;
 }): MobileCardKeyboardLayout {
   if (params.viewportWidth >= 640) {
-    return { isRealPhoneKeyboardOpen: false, cardTranslateY: 0, tuckedExtrasHeight: 0 };
+    return {
+      isRealPhoneKeyboardOpen: false,
+      cardTranslateY: 0,
+      tuckedExtrasHeight: 0,
+      containerTopPx: 0,
+      containerHeightPx: null,
+      cardMaxHeightPx: null,
+      collapseExtras: false,
+    };
   }
 
   const innerH = Math.max(0, Number(params.windowInnerHeight) || 0);
@@ -732,34 +751,34 @@ export function computeMobileCardKeyboardLayout(params: {
     baseline > 0 && (heightDrop >= 120 || currentHeight < baseline * 0.82);
 
   if (!isRealPhoneKeyboardOpen) {
-    return { isRealPhoneKeyboardOpen: false, cardTranslateY: 0, tuckedExtrasHeight: 0 };
-  }
-
-  const overlayInset = computeMobileKeyboardInset({
-    viewportWidth: params.viewportWidth,
-    windowInnerHeight: innerH,
-    visualViewportHeight: vvH,
-  });
-
-  const safeExtras = params.authStep === 'primary' ? Math.max(0, Math.round(Number(params.extrasHeight) || 0)) : 0;
-
-  if (overlayInset > 0) {
-    // Overlay keyboard (mobile browser): lift card only enough to place Sign In above the keyboard
-    // while leaving Google, Passkey & Agree physically underneath the keyboard.
-    const liftPx = Math.max(0, overlayInset - safeExtras);
     return {
-      isRealPhoneKeyboardOpen: true,
-      cardTranslateY: liftPx > 0 ? -liftPx : 0,
-      tuckedExtrasHeight: safeExtras,
+      isRealPhoneKeyboardOpen: false,
+      cardTranslateY: 0,
+      tuckedExtrasHeight: 0,
+      containerTopPx: 0,
+      containerHeightPx: null,
+      cardMaxHeightPx: null,
+      collapseExtras: false,
     };
   }
 
-  // adjustResize keyboard (Android APK / Chrome resize): push the bottom extras section down
-  // beneath the resized bottom edge so Sign In sits right above the keyboard and extras hide under it.
+  const rawOffsetTop =
+    typeof params.visualViewportOffsetTop === 'number' && Number.isFinite(params.visualViewportOffsetTop)
+      ? Math.max(0, Math.round(params.visualViewportOffsetTop))
+      : 0;
+  const clampedVisibleHeight = Math.max(240, Math.round(currentHeight));
+  // Reserve 84px at the top for status bar + back chevron + compact SmartRun brand
+  const cardMaxHeightPx = Math.max(180, clampedVisibleHeight - 84);
+
   return {
     isRealPhoneKeyboardOpen: true,
-    cardTranslateY: safeExtras,
-    tuckedExtrasHeight: safeExtras,
+    cardTranslateY: 0,
+    tuckedExtrasHeight: 0,
+    containerTopPx: rawOffsetTop,
+    containerHeightPx: clampedVisibleHeight,
+    cardMaxHeightPx,
+    collapseExtras: params.authStep === 'primary',
   };
 }
+
 

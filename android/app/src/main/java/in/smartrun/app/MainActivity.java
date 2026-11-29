@@ -17,6 +17,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.IntentSenderRequest;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -52,6 +53,14 @@ import com.getcapacitor.BridgeWebViewClient;
 import com.google.android.gms.auth.api.phone.SmsRetriever;
 import com.google.android.gms.common.api.CommonStatusCodes;
 import com.google.android.gms.common.api.Status;
+import com.google.android.play.core.appupdate.AppUpdateInfo;
+import com.google.android.play.core.appupdate.AppUpdateManager;
+import com.google.android.play.core.appupdate.AppUpdateManagerFactory;
+import com.google.android.play.core.appupdate.AppUpdateOptions;
+import com.google.android.play.core.install.InstallStateUpdatedListener;
+import com.google.android.play.core.install.model.AppUpdateType;
+import com.google.android.play.core.install.model.InstallStatus;
+import com.google.android.play.core.install.model.UpdateAvailability;
 import com.google.firebase.auth.FirebaseAuth;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -75,6 +84,68 @@ public class MainActivity extends BridgeActivity {
     private String pendingPasskeyRequestId = null;
     private JSONObject pendingPasskeyPayload = null;
     private String lastDeliveredPasskeyRequestId = null;
+
+    // Google Play In-App Updates (Flexible Native Flow)
+    private static final String UPDATE_PREFS_NAME = "smartrun_in_app_update";
+    private static final String KEY_DISMISSED_VERSION = "dismissed_version_code";
+    private static final String KEY_DISMISSED_AT = "dismissed_at_ms";
+    private static final long UPDATE_DISMISS_COOLDOWN_MS = 24L * 60L * 60L * 1000L;
+    private AppUpdateManager appUpdateManager = null;
+    private boolean isInAppUpdateListenerRegistered = false;
+    private volatile boolean isInAppUpdateFlowActive = false;
+    private volatile boolean isFlexibleUpdateDownloaded = false;
+    private volatile boolean userDismissedInAppUpdateThisSession = false;
+    private volatile int latestAvailableVersionCode = 0;
+    private volatile String latestAppUpdateStateJson = "";
+    private String pendingAppUpdateEventJson = null;
+
+    private final ActivityResultLauncher<IntentSenderRequest> inAppUpdateLauncher =
+        registerForActivityResult(
+            new ActivityResultContracts.StartIntentSenderForResult(),
+            result -> {
+                isInAppUpdateFlowActive = false;
+                try {
+                    if (result != null && result.getResultCode() == Activity.RESULT_OK) {
+                        dispatchAppUpdateStateToWebView("DOWNLOADING", 0L, 0L, latestAvailableVersionCode);
+                    } else if (result != null && result.getResultCode() == Activity.RESULT_CANCELED) {
+                        userDismissedInAppUpdateThisSession = true;
+                        recordUpdateDismissed(latestAvailableVersionCode);
+                        dispatchAppUpdateStateToWebView("CANCELED", 0L, 0L, latestAvailableVersionCode);
+                    } else {
+                        dispatchAppUpdateStateToWebView("FAILED", 0L, 0L, latestAvailableVersionCode);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        );
+
+    private final InstallStateUpdatedListener inAppUpdateListener = state -> {
+        try {
+            if (state == null) return;
+            int status = state.installStatus();
+            long bytesDownloaded = Math.max(0L, state.bytesDownloaded());
+            long totalBytes = Math.max(0L, state.totalBytesToDownload());
+            if (status == InstallStatus.DOWNLOADING) {
+                dispatchAppUpdateStateToWebView("DOWNLOADING", bytesDownloaded, totalBytes, latestAvailableVersionCode);
+            } else if (status == InstallStatus.DOWNLOADED) {
+                isFlexibleUpdateDownloaded = true;
+                isInAppUpdateFlowActive = false;
+                dispatchAppUpdateStateToWebView("DOWNLOADED", bytesDownloaded, totalBytes, latestAvailableVersionCode);
+            } else if (status == InstallStatus.INSTALLING) {
+                dispatchAppUpdateStateToWebView("INSTALLING", bytesDownloaded, totalBytes, latestAvailableVersionCode);
+            } else if (status == InstallStatus.INSTALLED) {
+                isFlexibleUpdateDownloaded = false;
+                isInAppUpdateFlowActive = false;
+                unregisterInAppUpdateListener();
+                dispatchAppUpdateStateToWebView("INSTALLED", bytesDownloaded, totalBytes, latestAvailableVersionCode);
+            } else if (status == InstallStatus.FAILED) {
+                isInAppUpdateFlowActive = false;
+                dispatchAppUpdateStateToWebView("FAILED", bytesDownloaded, totalBytes, latestAvailableVersionCode);
+            } else if (status == InstallStatus.CANCELED) {
+                isInAppUpdateFlowActive = false;
+                dispatchAppUpdateStateToWebView("CANCELED", bytesDownloaded, totalBytes, latestAvailableVersionCode);
+            }
+        } catch (Throwable ignored) {}
+    };
 
     private static final Pattern OTP_HASH_PATTERN = Pattern.compile("#(\\d{6})\\b");
     private static final Pattern OTP_KEYWORD_PATTERN =
@@ -528,6 +599,219 @@ public class MainActivity extends BridgeActivity {
         } catch (Throwable ignored) {}
     }
 
+    public class SmartRunAppUpdateBridge {
+        @JavascriptInterface
+        public boolean isSupported() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public void checkForUpdate(final boolean forcePrompt) {
+            runOnUiThread(() -> checkAndPromptFlexibleUpdate(forcePrompt));
+        }
+
+        @JavascriptInterface
+        public void completeUpdate() {
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || appUpdateManager == null) {
+                    return;
+                }
+                try {
+                    dispatchAppUpdateStateToWebView("INSTALLING", 0L, 0L, latestAvailableVersionCode);
+                    appUpdateManager.completeUpdate();
+                } catch (Throwable ignored) {}
+            });
+        }
+
+        @JavascriptInterface
+        @NonNull
+        public String getLatestState() {
+            return latestAppUpdateStateJson != null ? latestAppUpdateStateJson : "";
+        }
+    }
+
+    private void initInAppUpdates() {
+        try {
+            appUpdateManager = AppUpdateManagerFactory.create(this);
+            registerInAppUpdateListener();
+            View decor = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decor != null) {
+                // Delay slightly after cold start so splash screen, insets, and auth stay smooth
+                decor.postDelayed(() -> checkAndPromptFlexibleUpdate(false), 2500L);
+            } else {
+                checkAndPromptFlexibleUpdate(false);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void registerInAppUpdateListener() {
+        if (appUpdateManager == null || isInAppUpdateListenerRegistered) {
+            return;
+        }
+        try {
+            appUpdateManager.registerListener(inAppUpdateListener);
+            isInAppUpdateListenerRegistered = true;
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterInAppUpdateListener() {
+        if (appUpdateManager == null || !isInAppUpdateListenerRegistered) {
+            return;
+        }
+        try {
+            appUpdateManager.unregisterListener(inAppUpdateListener);
+        } catch (Throwable ignored) {
+        } finally {
+            isInAppUpdateListenerRegistered = false;
+        }
+    }
+
+    private boolean isUpdateDismissCooldownActive(int availableVersionCode) {
+        try {
+            android.content.SharedPreferences prefs =
+                getApplicationContext().getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE);
+            int dismissedVer = prefs.getInt(KEY_DISMISSED_VERSION, -1);
+            long dismissedAt = prefs.getLong(KEY_DISMISSED_AT, 0L);
+            if (dismissedVer == availableVersionCode && dismissedAt > 0L) {
+                return (System.currentTimeMillis() - dismissedAt) < UPDATE_DISMISS_COOLDOWN_MS;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void recordUpdateDismissed(int availableVersionCode) {
+        if (availableVersionCode <= 0) return;
+        try {
+            getApplicationContext()
+                .getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_DISMISSED_VERSION, availableVersionCode)
+                .putLong(KEY_DISMISSED_AT, System.currentTimeMillis())
+                .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private void checkAndPromptFlexibleUpdate(final boolean forcePrompt) {
+        if (isFinishing() || isDestroyed() || appUpdateManager == null || isInAppUpdateFlowActive) {
+            return;
+        }
+        if (!forcePrompt && userDismissedInAppUpdateThisSession) {
+            return;
+        }
+        try {
+            registerInAppUpdateListener();
+            appUpdateManager.getAppUpdateInfo().addOnSuccessListener(appUpdateInfo -> {
+                if (appUpdateInfo == null || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                int availableVer = appUpdateInfo.availableVersionCode();
+                if (availableVer > 0) {
+                    latestAvailableVersionCode = availableVer;
+                }
+
+                // If a Flexible update finished downloading earlier, immediately prompt restart
+                if (appUpdateInfo.installStatus() == InstallStatus.DOWNLOADED) {
+                    isFlexibleUpdateDownloaded = true;
+                    dispatchAppUpdateStateToWebView("DOWNLOADED", 0L, 0L, latestAvailableVersionCode);
+                    return;
+                }
+
+                if (appUpdateInfo.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE
+                    && appUpdateInfo.isUpdateTypeAllowed(AppUpdateType.FLEXIBLE)) {
+                    if (!forcePrompt && isUpdateDismissCooldownActive(availableVer)) {
+                        return;
+                    }
+                    // Never interrupt an active passkey biometric sheet, SMS OTP consent, or backgrounded activity
+                    if (!isActivityResumed
+                        || !getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)
+                        || activePasskeyCancellationSignal != null
+                        || isLaunchingSmsConsent) {
+                        return;
+                    }
+                    try {
+                        isInAppUpdateFlowActive = true;
+                        boolean started = appUpdateManager.startUpdateFlowForResult(
+                            appUpdateInfo,
+                            inAppUpdateLauncher,
+                            AppUpdateOptions.newBuilder(AppUpdateType.FLEXIBLE).build()
+                        );
+                        if (!started) {
+                            isInAppUpdateFlowActive = false;
+                        }
+                    } catch (Throwable ignored) {
+                        isInAppUpdateFlowActive = false;
+                    }
+                }
+            }).addOnFailureListener(e -> {
+                // Silent failure on sideloaded / non-Play Store APKs (e.g. ERROR_APP_NOT_OWNED)
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void checkDownloadedUpdateOnResume() {
+        if (isFinishing() || isDestroyed() || appUpdateManager == null) {
+            return;
+        }
+        try {
+            appUpdateManager.getAppUpdateInfo().addOnSuccessListener(appUpdateInfo -> {
+                if (appUpdateInfo == null || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                int availableVer = appUpdateInfo.availableVersionCode();
+                if (availableVer > 0) {
+                    latestAvailableVersionCode = availableVer;
+                }
+                if (appUpdateInfo.installStatus() == InstallStatus.DOWNLOADED) {
+                    isFlexibleUpdateDownloaded = true;
+                    dispatchAppUpdateStateToWebView("DOWNLOADED", 0L, 0L, latestAvailableVersionCode);
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void dispatchAppUpdateStateToWebView(
+        @NonNull String status,
+        long bytesDownloaded,
+        long totalBytesToDownload,
+        int availableVersionCode
+    ) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("status", status);
+            payload.put("bytesDownloaded", bytesDownloaded);
+            payload.put("totalBytesToDownload", totalBytesToDownload);
+            if (availableVersionCode > 0) {
+                payload.put("availableVersionCode", availableVersionCode);
+            }
+            final String payloadStr = payload.toString();
+            latestAppUpdateStateJson = payloadStr;
+
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (!isActivityResumed || getBridge() == null || getBridge().getWebView() == null) {
+                    pendingAppUpdateEventJson = payloadStr;
+                    return;
+                }
+                evaluateAppUpdateEventJs(payloadStr);
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void evaluateAppUpdateEventJs(@NonNull String payloadStr) {
+        if (isFinishing() || isDestroyed() || getBridge() == null || getBridge().getWebView() == null) {
+            return;
+        }
+        try {
+            String js =
+                "window.dispatchEvent(new CustomEvent('smartrun:app-update', { detail: " +
+                payloadStr +
+                " }));";
+            getBridge().getWebView().evaluateJavascript(js, null);
+        } catch (Throwable ignored) {}
+    }
+
     @SuppressWarnings("deprecation")
     private Status getStatusFromExtras(Bundle extras) {
         try {
@@ -804,10 +1088,14 @@ public class MainActivity extends BridgeActivity {
             webView.addJavascriptInterface(new SmartRunInsetsBridge(), "SmartRunInsets");
             webView.addJavascriptInterface(new SmartRunOtpBridge(), "SmartRunOtp");
             webView.addJavascriptInterface(new SmartRunPasskeyBridge(), "SmartRunPasskey");
+            webView.addJavascriptInterface(new SmartRunAppUpdateBridge(), "SmartRunAppUpdate");
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 webView.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
             }
         }
+
+        // Initialize Google Play Native Flexible In-App Updates (non-blocking, Play Store builds)
+        initInAppUpdates();
 
         // Single authoritative insets handler: measure density-normalized DP insets for CSS variables
         // and zero out systemBars + displayCutout insets passed to WebView (preserving IME keyboard insets)
@@ -951,6 +1239,19 @@ public class MainActivity extends BridgeActivity {
                 launchConsentIntentSafely(toLaunch);
             }
         }
+
+        // Flush any queued Play In-App Update status & verify if a Flexible download completed in background
+        if (pendingAppUpdateEventJson != null) {
+            final String updateEventJson = pendingAppUpdateEventJson;
+            pendingAppUpdateEventJson = null;
+            View decorForUpdate = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decorForUpdate != null) {
+                decorForUpdate.postDelayed(() -> evaluateAppUpdateEventJs(updateEventJson), 120L);
+            } else {
+                evaluateAppUpdateEventJs(updateEventJson);
+            }
+        }
+        checkDownloadedUpdateOnResume();
     }
 
     @Override
@@ -967,7 +1268,9 @@ public class MainActivity extends BridgeActivity {
         pendingSmsOtpMessage = null;
         pendingPasskeyRequestId = null;
         pendingPasskeyPayload = null;
+        pendingAppUpdateEventJson = null;
         cancelActivePasskeyRequest();
+        unregisterInAppUpdateListener();
         try {
             passkeyExecutor.shutdownNow();
         } catch (Throwable ignored) {}
