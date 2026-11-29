@@ -5,8 +5,10 @@ import {
   buildFirestoreEmailIndexKey,
   extractLinkedUserIdFromIndexDoc,
   extractUserMetadataPasskeys,
+  filterPasskeysForOwner,
   formatPasskeyError,
   getEmailIndexLookupKeys,
+  mergeAuthoritativePasskeySources,
   mergePasskeyRecords,
   normalizeAndroidCredentialOptions,
   sanitizePasskeyDeviceName,
@@ -253,4 +255,82 @@ test('shouldRetryPasskeyWithFallbackToken retries on both 401 and 403 when a fal
   assert.equal(shouldRetryPasskeyWithFallbackToken(200, true), false);
   assert.equal(shouldRetryPasskeyWithFallbackToken(500, true), false);
 });
+
+test('mergePasskeyRecords preserves newer renamed deviceName based on updatedAt even if an older cache is merged later', () => {
+  const renamed = {
+    id: 'cred-rename-1',
+    publicKey: 'pk-1',
+    userId: 'user-1',
+    counter: 2,
+    deviceName: 'My Work MacBook',
+    createdAt: '2026-11-28T10:00:00.000Z',
+    updatedAt: '2026-11-29T12:00:00.000Z',
+  };
+  const staleCache = {
+    id: 'cred-rename-1',
+    publicKey: 'pk-1',
+    userId: 'user-1',
+    counter: 1,
+    deviceName: 'MacBook (Touch ID)',
+    createdAt: '2026-11-28T10:00:00.000Z',
+    updatedAt: '2026-11-28T10:00:00.000Z',
+  };
+
+  const merged = mergePasskeyRecords([renamed], [staleCache]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].deviceName, 'My Work MacBook');
+  assert.equal(merged[0].counter, 2);
+});
+
+test('mergeAuthoritativePasskeySources blocks stale JWT/local resurrection after delete and falls back when cloud is offline', () => {
+  const staleJwtCred = {
+    id: 'cred-deleted',
+    publicKey: 'pk-del',
+    userId: 'user-1',
+    counter: 1,
+    deviceName: 'Old Phone',
+    createdAt: '2026-11-28T10:00:00.000Z',
+  };
+
+  // Authoritative cloud table returned [] after deletion -> stale JWT and stale container disk must NOT resurrect it
+  const afterDelete = mergeAuthoritativePasskeySources({
+    tableCreds: [],
+    firestoreCreds: [],
+    adminMetaCreds: null,
+    jwtMetaCreds: [staleJwtCred],
+    localCreds: [staleJwtCred],
+  });
+  assert.deepEqual(afterDelete, []);
+
+  // When NO authoritative cloud store answered (all null), gracefully fall back to JWT + local cache
+  const fallback = mergeAuthoritativePasskeySources({
+    tableCreds: null,
+    firestoreCreds: null,
+    adminMetaCreds: null,
+    jwtMetaCreds: [staleJwtCred],
+    localCreds: [],
+  });
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].id, 'cred-deleted');
+});
+
+test('filterPasskeysForOwner matches linked userId, verified email, and verified 10-digit phone while excluding other users', () => {
+  const records = [
+    { id: 'c1', publicKey: 'p1', userId: 'uid_9876543210', userPhone: '+919876543210', counter: 0, createdAt: '2026-11-28T01:00:00Z' },
+    { id: 'c2', publicKey: 'p2', userId: 'other-phone-uuid', userEmail: 'owner@smartrun.in', counter: 0, createdAt: '2026-11-28T02:00:00Z' },
+    { id: 'c3', publicKey: 'p3', userId: 'stranger-uuid', userEmail: 'stranger@example.com', userPhone: '+919000000000', counter: 0, createdAt: '2026-11-28T03:00:00Z' },
+  ];
+
+  const owned = filterPasskeysForOwner(records, {
+    allowedUserIds: ['google-uuid-1'],
+    verifiedEmails: ['owner@smartrun.in'],
+    verifiedPhones: ['9876543210'],
+  });
+
+  assert.deepEqual(
+    owned.map((c) => c.id),
+    ['c2', 'c1']
+  );
+});
+
 

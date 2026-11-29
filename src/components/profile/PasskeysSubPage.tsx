@@ -33,7 +33,7 @@ interface PasskeysSubPageProps {
 
 export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, onBack }) => {
   const [passkeys, setPasskeys] = useState<PasskeyItem[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
   const [isRegistering, setIsRegistering] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isSupported, setIsSupported] = useState(true);
@@ -82,55 +82,83 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     return { primary: supabaseToken || serverToken || null, fallback: null };
   };
 
+  const sendPasskeyRequestWithToken = (
+    path: string,
+    token: string | null,
+    init: { method?: string; body?: Record<string, any> } = {}
+  ): Promise<Response> => {
+    const headers: Record<string, string> = {};
+    if (init.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return fetch(apiUrl(path), {
+      method: init.method || 'GET',
+      credentials: isNativeApp ? 'omit' : 'include',
+      headers,
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined
+    });
+  };
+
   // Sends passkey API requests without custom CORS preflight headers (platform goes in JSON body)
-  // and automatically retries once with the server session token if a cached Supabase JWT returns 401.
+  // and automatically retries once with the server session token if a cached Supabase JWT returns 401/403.
   const fetchPasskeyApi = async (
     path: string,
     init: { method?: string; body?: Record<string, any> } = {}
   ): Promise<Response> => {
     const { primary, fallback } = await resolveFreshAuthTokens();
-    const doRequest = (token: string | null) => {
-      const headers: Record<string, string> = {};
-      if (init.body !== undefined) {
-        headers['Content-Type'] = 'application/json';
-      }
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
-      return fetch(apiUrl(path), {
-        method: init.method || 'GET',
-        credentials: isNativeApp ? 'omit' : 'include',
-        headers,
-        body: init.body !== undefined ? JSON.stringify(init.body) : undefined
-      });
-    };
-
-    const firstRes = await doRequest(primary);
+    const firstRes = await sendPasskeyRequestWithToken(path, primary, init);
     if (shouldRetryPasskeyWithFallbackToken(firstRes.status, Boolean(fallback))) {
-      return await doRequest(fallback);
+      return await sendPasskeyRequestWithToken(path, fallback, init);
     }
     return firstRes;
   };
 
-  // Fetch registered passkeys for this user (both server-side and Supabase Auth)
+  // Fetch registered passkeys for this user (authoritative server list across all linked account IDs)
   const loadPasskeys = async (opts?: { preserveOnFailure?: boolean; silentErrors?: boolean }) => {
-    if (!userId) return;
     setIsLoading(true);
     try {
       let combined: PasskeyItem[] = [];
+      let serverLoadSucceeded = false;
       let serverLoadError: string | null = null;
 
       // 1. Fetch from server passkey store (merges all linked IDs for the signed-in user)
       try {
-        let res = await fetchPasskeyApi(`/api/auth/passkey/list?userId=${encodeURIComponent(userId)}`);
+        const { primary, fallback } = await resolveFreshAuthTokens();
+        const initialPath = userId
+          ? `/api/auth/passkey/list?userId=${encodeURIComponent(userId)}`
+          : '/api/auth/passkey/list';
+        let res = await sendPasskeyRequestWithToken(initialPath, primary);
+        if (shouldRetryPasskeyWithFallbackToken(res.status, Boolean(fallback))) {
+          res = await sendPasskeyRequestWithToken(initialPath, fallback);
+        }
         // If local userProfile.id differs from the active token's primary ID (e.g. linked phone/Google account),
         // retry without ?userId= so the server authoritatively returns the authenticated session's passkeys.
-        if (res.status === 403) {
-          res = await fetchPasskeyApi('/api/auth/passkey/list');
+        if (res.status === 403 && userId) {
+          res = await sendPasskeyRequestWithToken('/api/auth/passkey/list', primary);
+          if (shouldRetryPasskeyWithFallbackToken(res.status, Boolean(fallback))) {
+            res = await sendPasskeyRequestWithToken('/api/auth/passkey/list', fallback);
+          }
         }
+
         const data = await res.json().catch(() => null);
         if (res.ok && data && data.success && Array.isArray(data.credentials)) {
+          serverLoadSucceeded = true;
           combined = [...data.credentials];
+
+          // If primary token returned 0 passkeys and a distinct fallback session token exists
+          // (e.g. Supabase token vs server session token), check fallback once so linked passkeys never hide.
+          if (combined.length === 0 && fallback) {
+            try {
+              const fbRes = await sendPasskeyRequestWithToken('/api/auth/passkey/list', fallback);
+              const fbData = await fbRes.json().catch(() => null);
+              if (fbRes.ok && fbData?.success && Array.isArray(fbData.credentials) && fbData.credentials.length > 0) {
+                combined = [...fbData.credentials];
+              }
+            } catch {}
+          }
         } else if (!res.ok) {
           serverLoadError =
             res.status === 401
@@ -142,25 +170,28 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
         serverLoadError = formatPasskeyError(err, { isNativeApp, mode: 'login' }).message;
       }
 
-      // 2. Merge passkeys from Supabase Auth user_metadata & native passkey API if enrolled
-      try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        const metaPasskeys = extractUserMetadataPasskeys(sessionData?.session?.user);
-        if (metaPasskeys.length > 0) {
-          const existingIds = new Set(combined.map((c) => c.id));
-          metaPasskeys.forEach((pk) => {
-            if (!existingIds.has(pk.id)) {
-              existingIds.add(pk.id);
-              combined.push({
-                id: pk.id,
-                deviceName: pk.deviceName || 'Saved Passkey',
-                createdAt: pk.createdAt,
-                lastUsedAt: pk.lastUsedAt
-              });
-            }
-          });
-        }
-      } catch {}
+      // 2. Only fall back to cached Supabase JWT user_metadata.passkeys when the server list failed,
+      // so stale JWT claims can never resurrect deleted passkeys or revert freshly renamed passkeys.
+      if (!serverLoadSucceeded) {
+        try {
+          const { data: sessionData } = await supabase.auth.getSession();
+          const metaPasskeys = extractUserMetadataPasskeys(sessionData?.session?.user);
+          if (metaPasskeys.length > 0) {
+            const existingIds = new Set(combined.map((c) => c.id));
+            metaPasskeys.forEach((pk) => {
+              if (!existingIds.has(pk.id)) {
+                existingIds.add(pk.id);
+                combined.push({
+                  id: pk.id,
+                  deviceName: pk.deviceName || 'Saved Passkey',
+                  createdAt: pk.createdAt,
+                  lastUsedAt: pk.lastUsedAt
+                });
+              }
+            });
+          }
+        } catch {}
+      }
 
       try {
         if ((supabase.auth as any)?.passkey?.list) {
@@ -219,17 +250,25 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     const startTs = Date.now();
 
     try {
-      // 1. Get registration options from server
-      const optRes = await fetchPasskeyApi('/api/auth/passkey/register-options', {
+      // 1. Get registration options from server (retry without userId if linked profile alias returns 403)
+      const optBodyBase = {
+        email: userProfile?.email || undefined,
+        phone: userProfile?.phone || undefined,
+        fullName: userProfile?.name || 'Customer',
+        platform: platformTag
+      };
+      let optRes = await fetchPasskeyApi('/api/auth/passkey/register-options', {
         method: 'POST',
-        body: {
-          userId,
-          email: userProfile?.email || undefined,
-          phone: userProfile?.phone || undefined,
-          fullName: userProfile?.name || 'Customer',
-          platform: platformTag
-        }
+        body: userId ? { userId, ...optBodyBase } : optBodyBase
       });
+      let usedExplicitUserId = Boolean(userId);
+      if (optRes.status === 403 && userId) {
+        usedExplicitUserId = false;
+        optRes = await fetchPasskeyApi('/api/auth/passkey/register-options', {
+          method: 'POST',
+          body: optBodyBase
+        });
+      }
 
       const optData = await optRes.json().catch(() => null);
       if (!optRes.ok || !optData || !optData.success || !optData.options) {
@@ -270,7 +309,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
       const verifyRes = await fetchPasskeyApi('/api/auth/passkey/register-verify', {
         method: 'POST',
         body: {
-          userId,
+          ...(usedExplicitUserId && userId ? { userId } : {}),
           response: regResp,
           challengeToken: optData.challengeToken,
           deviceName: deviceLabel,
@@ -308,6 +347,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
           ? 'Passkey saved! Next time you sign in on SmartRun, tap Passkey to unlock instantly with your fingerprint or screen lock.'
           : 'Passkey saved! Next time you sign in, tap Passkey or select it from your browser autofill bar.'
       });
+      supabase.auth.refreshSession().catch(() => {});
       await loadPasskeys({ preserveOnFailure: true, silentErrors: true });
     } catch (err: any) {
       const formatted = formatPasskeyError(err, {
@@ -339,14 +379,18 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
         console.debug('[Supabase Passkey Delete notice]:', sbErr);
       }
 
-      const res = await fetchPasskeyApi(
-        `/api/auth/passkey/${encodeURIComponent(id)}?userId=${encodeURIComponent(userId)}`,
-        { method: 'DELETE' }
-      );
+      const deletePath = userId
+        ? `/api/auth/passkey/${encodeURIComponent(id)}?userId=${encodeURIComponent(userId)}`
+        : `/api/auth/passkey/${encodeURIComponent(id)}`;
+      let res = await fetchPasskeyApi(deletePath, { method: 'DELETE' });
+      if (res.status === 403 && userId) {
+        res = await fetchPasskeyApi(`/api/auth/passkey/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      }
       const data = await res.json().catch(() => null);
       if (res.ok && data && data.success) {
         setPasskeys((prev) => prev.filter((p) => p.id !== id));
         setMessage({ type: 'success', text: 'Passkey removed.' });
+        supabase.auth.refreshSession().catch(() => {});
       } else {
         setMessage({ type: 'error', text: data?.error || 'Failed to delete passkey.' });
       }
@@ -385,16 +429,24 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     setIsSavingRename(true);
     setMessage(null);
     try {
-      const res = await fetchPasskeyApi(
-        `/api/auth/passkey/${encodeURIComponent(pk.id)}?userId=${encodeURIComponent(userId)}`,
-        {
+      const renamePath = userId
+        ? `/api/auth/passkey/${encodeURIComponent(pk.id)}?userId=${encodeURIComponent(userId)}`
+        : `/api/auth/passkey/${encodeURIComponent(pk.id)}`;
+      let res = await fetchPasskeyApi(renamePath, {
+        method: 'PATCH',
+        body: {
+          ...(userId ? { userId } : {}),
+          deviceName: validated.name
+        }
+      });
+      if (res.status === 403 && userId) {
+        res = await fetchPasskeyApi(`/api/auth/passkey/${encodeURIComponent(pk.id)}`, {
           method: 'PATCH',
           body: {
-            userId,
             deviceName: validated.name
           }
-        }
-      );
+        });
+      }
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Failed to rename passkey.');
@@ -406,6 +458,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
       );
       setMessage({ type: 'success', text: 'Passkey name updated.' });
       cancelRenamePasskey();
+      supabase.auth.refreshSession().catch(() => {});
     } catch (err: any) {
       setMessage({ type: 'error', text: err?.message || 'Failed to rename passkey.' });
     } finally {

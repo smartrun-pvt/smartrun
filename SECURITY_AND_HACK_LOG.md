@@ -161,5 +161,13 @@
   3. Unified customer cancellation + Razorpay refund + `mark_refund_manual_processing` fallback into `src/services/orderCancelService.ts` and added `writeAuditLog` coverage in `POST /api/razorpay/refund` for refund start (`payment.refund_start`), success, and all failure paths.
   4. Removed all hardcoded sample rider defaults (`WB 02 AR 4491`, `Debabrata Das`, `4.9`, `168`) from server and client; `RiderDetailsCard` returns `null` when no partner is assigned.
 
+## Threat 24: Cross-Device Passkey Exposure, Stale JWT Resurrection & Cross-Account Rename/Delete IDOR
+- **Attack Vector**: 1) A dedicated `public.user_passkeys` table without strict RLS could expose WebAuthn public keys, credential IDs, emails, and phones to `anon`/`authenticated` PostgREST queries; 2) Client-supplied `userId` / email / phone params could attempt IDOR to list, rename, or delete another user's passkeys; 3) Stale Supabase JWT `user_metadata.passkeys` or stale Cloud Run container disk caches could resurrect deleted passkeys or silently revert custom passkey renames.
+- **Defense**:
+  1. `supabase/migrations/20261129_user_passkeys.sql` enables RLS with **zero public policies** and executes `REVOKE ALL ON public.user_passkeys FROM anon, authenticated`, restricting access exclusively to the backend service-role client.
+  2. `resolveAuthenticatedPasskeyActor` derives `allowedUserIds`, `verifiedEmails`, and `verifiedPhones` strictly from verified Bearer tokens, signed server session cookies, and server-side profile records (never from untrusted query/body params), and `filterPasskeysForOwner` + route ownership checks reject cross-account rename/delete attempts with `403`.
+  3. `mergeAuthoritativePasskeySources` and `updatedAt` timestamp comparison make cloud stores authoritative over stale JWT claims and container disk caches, while `DELETE /api/auth/passkey/:id` purges the credential across Supabase `user_passkeys`, Firestore, Supabase Auth metadata, and local cache.
+
+
 
 

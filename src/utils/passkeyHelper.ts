@@ -458,6 +458,7 @@ export interface StoredPasskeyRecord {
   transports?: string[];
   deviceName?: string;
   lastUsedAt?: string;
+  updatedAt?: string;
 }
 
 /**
@@ -500,6 +501,9 @@ export function sanitizePasskeyRecordForStorage(raw: Partial<StoredPasskeyRecord
   if (typeof raw.lastUsedAt === 'string' && raw.lastUsedAt.trim()) {
     clean.lastUsedAt = raw.lastUsedAt.trim();
   }
+  if (typeof raw.updatedAt === 'string' && raw.updatedAt.trim()) {
+    clean.updatedAt = raw.updatedAt.trim();
+  }
   if (Array.isArray(raw.transports)) {
     const cleanTransports = raw.transports
       .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
@@ -527,14 +531,25 @@ export function mergePasskeyRecords(...lists: Array<Array<Partial<StoredPasskeyR
       if (!existing) {
         byId.set(sanitized.id, sanitized);
       } else {
-        const existingUsed = existing.lastUsedAt ? Date.parse(existing.lastUsedAt) : 0;
-        const nextUsed = sanitized.lastUsedAt ? Date.parse(sanitized.lastUsedAt) : 0;
+        const existingUsed = existing.lastUsedAt ? Date.parse(existing.lastUsedAt) || 0 : 0;
+        const nextUsed = sanitized.lastUsedAt ? Date.parse(sanitized.lastUsedAt) || 0 : 0;
+        const existingUpdated = existing.updatedAt ? Date.parse(existing.updatedAt) || 0 : 0;
+        const nextUpdated = sanitized.updatedAt ? Date.parse(sanitized.updatedAt) || 0 : 0;
+        // If existing carries a strictly newer explicit updatedAt (e.g., from a recent rename),
+        // preserve existing's deviceName so older cached records cannot revert custom names.
+        const keepExistingName = existingUpdated > nextUpdated && Boolean(existing.deviceName);
         byId.set(sanitized.id, {
           ...existing,
           ...sanitized,
           counter: Math.max(existing.counter, sanitized.counter),
-          deviceName: sanitized.deviceName || existing.deviceName,
+          deviceName: keepExistingName
+            ? existing.deviceName
+            : sanitized.deviceName || existing.deviceName,
           lastUsedAt: nextUsed >= existingUsed ? (sanitized.lastUsedAt || existing.lastUsedAt) : existing.lastUsedAt,
+          updatedAt:
+            existingUpdated > nextUpdated
+              ? existing.updatedAt
+              : sanitized.updatedAt || existing.updatedAt,
         });
       }
     }
@@ -679,5 +694,92 @@ export function shouldRetryPasskeyWithFallbackToken(
 ): boolean {
   return Boolean(hasFallbackToken) && (status === 401 || status === 403);
 }
+
+function extractLast10PhoneDigits(raw: unknown): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length >= 10) {
+    const last10 = digits.slice(-10);
+    if (/^[6-9]\d{9}$/.test(last10)) return last10;
+  }
+  return '';
+}
+
+/**
+ * Filters passkey records belonging to an authenticated user across all their verified
+ * linked userIds, verified emails, and verified 10-digit phone numbers.
+ */
+export function filterPasskeysForOwner(
+  records: Array<Partial<StoredPasskeyRecord>> | null | undefined,
+  owner: {
+    allowedUserIds: string[];
+    verifiedEmails?: string[];
+    verifiedPhones?: string[];
+  }
+): StoredPasskeyRecord[] {
+  if (!Array.isArray(records) || records.length === 0) return [];
+  const allowedIdSet = new Set(owner.allowedUserIds.map((id) => String(id || '').trim()).filter(Boolean));
+  const allowedEmailSet = new Set(
+    (owner.verifiedEmails || [])
+      .map((e) => String(e || '').trim().toLowerCase())
+      .filter((e) => e.includes('@') && !e.includes('@girirajpower.internal'))
+  );
+  const allowedPhoneSet = new Set(
+    (owner.verifiedPhones || []).map((p) => extractLast10PhoneDigits(p)).filter(Boolean)
+  );
+
+  const matched: StoredPasskeyRecord[] = [];
+  for (const raw of records) {
+    const clean = sanitizePasskeyRecordForStorage(raw);
+    if (!clean) continue;
+    const idMatches = allowedIdSet.has(clean.userId);
+    const emailMatches =
+      Boolean(clean.userEmail) && allowedEmailSet.has(clean.userEmail!.trim().toLowerCase());
+    const phone10 = extractLast10PhoneDigits(clean.userPhone);
+    const phoneMatches = Boolean(phone10) && allowedPhoneSet.has(phone10);
+    if (idMatches || emailMatches || phoneMatches) {
+      matched.push(clean);
+    }
+  }
+  return mergePasskeyRecords(matched);
+}
+
+/**
+ * Merges passkey sources with strict authoritative precedence:
+ * - Authoritative cloud stores (Supabase `user_passkeys` table, Firestore `users/{uid}`,
+ *   Supabase Admin `user_metadata`) take highest precedence over ephemeral local disk cache.
+ * - Stale JWT `user_metadata.passkeys` (`jwtMetaCreds`) is ONLY used as a fallback when no
+ *   authoritative cloud store was reachable, preventing deleted passkeys from resurrecting
+ *   and preventing stale JWT metadata from overwriting freshly renamed passkey names.
+ */
+export function mergeAuthoritativePasskeySources(sources: {
+  tableCreds?: StoredPasskeyRecord[] | null;
+  firestoreCreds?: StoredPasskeyRecord[] | null;
+  adminMetaCreds?: StoredPasskeyRecord[] | null;
+  jwtMetaCreds?: StoredPasskeyRecord[] | null;
+  localCreds?: StoredPasskeyRecord[] | null;
+}): StoredPasskeyRecord[] {
+  const hasAuthoritativeCloud =
+    sources.tableCreds !== null && sources.tableCreds !== undefined
+      ? true
+      : sources.firestoreCreds !== null && sources.firestoreCreds !== undefined
+        ? true
+        : sources.adminMetaCreds !== null && sources.adminMetaCreds !== undefined;
+
+  if (hasAuthoritativeCloud) {
+    // Authoritative cloud stores (Supabase table, Firestore users/{uid}.passkeys, Supabase Admin metadata)
+    // are the single source of truth across containers and devices. Returning cloudCombined directly
+    // guarantees deleted passkeys never resurrect from stale container disk or stale JWT claims,
+    // and renamed passkeys never revert.
+    return mergePasskeyRecords(
+      sources.adminMetaCreds || [],
+      sources.firestoreCreds || [],
+      sources.tableCreds || []
+    );
+  }
+
+  // No authoritative cloud store has a record yet (or cloud unavailable) -> fall back to JWT + local cache
+  return mergePasskeyRecords(sources.jwtMetaCreds || [], sources.localCreds || []);
+}
+
 
 

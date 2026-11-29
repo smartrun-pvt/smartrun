@@ -41,13 +41,21 @@ import {
   decodeBase64UrlToUtf8,
   extractLinkedUserIdFromIndexDoc,
   extractUserMetadataPasskeys,
+  filterPasskeysForOwner,
   getEmailIndexLookupKeys,
+  mergeAuthoritativePasskeySources,
   mergePasskeyRecords,
   normalizeAndroidCredentialOptions,
   resolveWebAuthnRpConfig,
   sanitizePasskeyDeviceName,
   sanitizePasskeyRecordForStorage
 } from "./src/utils/passkeyHelper";
+import {
+  deletePasskeyFromSupabaseTable,
+  findPasskeyByCredentialIdInSupabaseTable,
+  loadPasskeysFromSupabaseTable,
+  upsertPasskeysInSupabaseTable
+} from "./src/utils/passkeyCloudStore";
 import { isInternalPhoneEmail } from "./src/utils/phoneSessionSecurity";
 import {
   generateRandomSupabasePassword,
@@ -11220,6 +11228,7 @@ Knowledge Base & Service Details:
     deviceName?: string;
     createdAt: string;
     lastUsedAt?: string;
+    updatedAt?: string;
   }
 
   interface PasskeyChallengePayload {
@@ -11258,6 +11267,8 @@ Knowledge Base & Service Details:
     primaryUserId: string;
     supabaseAuthUserId: string;
     sbUserPasskeys: PasskeyRecord[];
+    verifiedEmails: string[];
+    verifiedPhones: string[];
   }> {
     const allowedSet = new Set<string>();
     let supabaseAuthUserId = "";
@@ -11399,6 +11410,7 @@ Knowledge Base & Service Details:
               }
               const rowPhone = extractCleanPhone10FromText(row?.phone);
               if (rowPhone) {
+                phoneCandidates.add(rowPhone);
                 allowedSet.add(`uid_${rowPhone}`);
               }
             }
@@ -11407,13 +11419,40 @@ Knowledge Base & Service Details:
       }
     }
 
+    // Step 3: Resolve any newly discovered phones to their linked Firestore & internal Supabase Auth UIDs
+    // so passkeys created while signed in via Phone OTP are always visible when signed in via Google (and vice versa).
+    const canUseSbAdminForActor = Boolean(sb?.auth?.admin && hasValidSupabaseServiceRoleKey());
+    for (const clean10 of phoneCandidates) {
+      allowedSet.add(`uid_${clean10}`);
+      if (serverFirestore) {
+        try {
+          const phoneRef = firestoreDoc(serverFirestore, "users_by_phone", clean10);
+          const snap = await firestoreGetDoc(phoneRef);
+          const linkedUid = snap.exists() ? extractLinkedUserIdFromIndexDoc(snap.data()) : "";
+          if (linkedUid) allowedSet.add(linkedUid);
+        } catch {}
+      }
+      if (canUseSbAdminForActor) {
+        try {
+          const internalUser = await findCanonicalInternalAuthUser(sb, `p${clean10}@girirajpower.internal`);
+          if (internalUser?.id) {
+            allowedSet.add(String(internalUser.id).trim());
+          }
+        } catch {}
+      }
+    }
+
     const allowedUserIds = Array.from(allowedSet);
+    const verifiedEmails = Array.from(emailCandidates);
+    const verifiedPhones = Array.from(phoneCandidates);
     return {
       authenticated: allowedUserIds.length > 0,
       allowedUserIds,
       primaryUserId: allowedUserIds[0] || "",
       supabaseAuthUserId,
-      sbUserPasskeys
+      sbUserPasskeys,
+      verifiedEmails,
+      verifiedPhones
     };
   }
 
@@ -11557,36 +11596,62 @@ Knowledge Base & Service Details:
     };
   }
 
-  async function loadUserPasskeysFromCloud(userIdOrIds: string | string[]): Promise<PasskeyRecord[]> {
+  async function loadUserPasskeysFromCloudDetailed(
+    userIdOrIds: string | string[],
+    extra?: { emails?: string[]; phones?: string[] }
+  ): Promise<{
+    tableCreds: PasskeyRecord[] | null;
+    firestoreCreds: PasskeyRecord[] | null;
+    adminMetaCreds: PasskeyRecord[] | null;
+    combined: PasskeyRecord[];
+  }> {
     const rawIds = Array.isArray(userIdOrIds) ? userIdOrIds : [userIdOrIds];
     const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id || "").trim()).filter(Boolean)));
-    if (uniqueIds.length === 0) return [];
+    const emails = Array.from(new Set((extra?.emails || []).map((e) => String(e || "").trim().toLowerCase()).filter(Boolean)));
+    const phones = Array.from(new Set((extra?.phones || []).map((p) => extractCleanPhone10FromText(p)).filter(Boolean)));
 
-    const collectedLists: Array<Array<Partial<PasskeyRecord>>> = [];
+    if (uniqueIds.length === 0 && emails.length === 0 && phones.length === 0) {
+      return { tableCreds: null, firestoreCreds: null, adminMetaCreds: null, combined: [] };
+    }
+
     const sb = getServerSupabase();
-    const canUseSbAdmin = Boolean(sb?.auth?.admin && hasValidSupabaseServiceRoleKey());
+    const hasServiceRole = hasValidSupabaseServiceRoleKey();
+    const canUseSbAdmin = Boolean(sb?.auth?.admin && hasServiceRole);
 
-    await Promise.all(
+    // 1. Dedicated Supabase `public.user_passkeys` table (primary durable cross-device store)
+    const tablePromise = loadPasskeysFromSupabaseTable(sb, hasServiceRole, {
+      userIds: uniqueIds,
+      emails,
+      phones
+    });
+
+    // 2. Firestore `users/{uid}.passkeys` & 3. Supabase Auth Admin `user_metadata.passkeys`
+    let hasFirestorePasskeyDoc = false;
+    const firestoreLists: Array<Array<Partial<PasskeyRecord>>> = [];
+    let hasAdminMetaPasskeys = false;
+    const adminMetaLists: Array<Array<Partial<PasskeyRecord>>> = [];
+
+    const legacyPromises = Promise.all(
       uniqueIds.map(async (uid) => {
-        // 1. Firestore users/{uid}.passkeys (allowed by firestore.rules for valid IDs)
         if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(uid)) {
           try {
             const userRef = firestoreDoc(serverFirestore, "users", uid);
             const snap = await firestoreGetDoc(userRef);
             if (snap.exists() && Array.isArray(snap.data()?.passkeys)) {
-              collectedLists.push(snap.data().passkeys);
+              hasFirestorePasskeyDoc = true;
+              firestoreLists.push(snap.data().passkeys);
             }
           } catch (e) {
             console.warn(`[Passkeys] Firestore read warning for ${uid}:`, (e as any)?.message || e);
           }
         }
 
-        // 2. Supabase Auth user_metadata.passkeys (when service role key is present and uid is a UUID)
         if (canUseSbAdmin && UUID_REGEX.test(uid)) {
           try {
             const { data: userRec } = await sb.auth.admin.getUserById(uid).catch(() => ({ data: null }));
             if (Array.isArray(userRec?.user?.user_metadata?.passkeys)) {
-              collectedLists.push(userRec.user.user_metadata.passkeys);
+              hasAdminMetaPasskeys = true;
+              adminMetaLists.push(userRec.user.user_metadata.passkeys);
             }
           } catch (e) {
             console.warn(`[Passkeys] Supabase admin read warning for ${uid}:`, (e as any)?.message || e);
@@ -11595,82 +11660,139 @@ Knowledge Base & Service Details:
       })
     );
 
-    return mergePasskeyRecords(...collectedLists);
+    const [tableCreds] = await Promise.all([tablePromise, legacyPromises]);
+    const firestoreCreds = hasFirestorePasskeyDoc ? mergePasskeyRecords(...firestoreLists) : null;
+    const adminMetaCreds = hasAdminMetaPasskeys ? mergePasskeyRecords(...adminMetaLists) : null;
+
+    const combined = mergePasskeyRecords(
+      adminMetaCreds || [],
+      firestoreCreds || [],
+      tableCreds || []
+    );
+
+    return { tableCreds, firestoreCreds, adminMetaCreds, combined };
+  }
+
+  async function loadUserPasskeysFromCloud(
+    userIdOrIds: string | string[],
+    extra?: { emails?: string[]; phones?: string[] }
+  ): Promise<PasskeyRecord[]> {
+    const detailed = await loadUserPasskeysFromCloudDetailed(userIdOrIds, extra);
+    return detailed.combined;
   }
 
   async function persistUserPasskeysToCloud(
     userIdOrIds: string | string[],
-    userCreds: PasskeyRecord[]
-  ): Promise<{ firestoreSaved: boolean; supabaseSaved: boolean }> {
+    userCreds: PasskeyRecord[],
+    opts?: { deleteCredentialIds?: string[] }
+  ): Promise<{ tableSaved: boolean; firestoreSaved: boolean; supabaseSaved: boolean }> {
     const rawIds = Array.isArray(userIdOrIds) ? userIdOrIds : [userIdOrIds];
     const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id || "").trim()).filter(Boolean)));
-    if (uniqueIds.length === 0) return { firestoreSaved: false, supabaseSaved: false };
+    if (uniqueIds.length === 0) return { tableSaved: false, firestoreSaved: false, supabaseSaved: false };
 
     // CRITICAL: Strip all `undefined` properties so Firestore setDoc() never throws
     // `Unsupported field value: undefined` on phone-only or email-only passkeys.
     const sanitizedCreds = mergePasskeyRecords(userCreds);
     const updatedAt = new Date().toISOString();
+    let tableSaved = false;
     let firestoreSaved = false;
     let supabaseSaved = false;
 
     const sb = getServerSupabase();
-    const canUseSbAdmin = Boolean(sb?.auth?.admin && hasValidSupabaseServiceRoleKey());
+    const hasServiceRole = hasValidSupabaseServiceRoleKey();
+    const canUseSbAdmin = Boolean(sb?.auth?.admin && hasServiceRole);
 
-    await Promise.all(
-      uniqueIds.map(async (uid) => {
-        // 1. Firestore users/{uid}
-        if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(uid)) {
-          try {
-            const userRef = firestoreDoc(serverFirestore, "users", uid);
-            await firestoreSetDoc(
-              userRef,
-              {
-                passkeys: sanitizedCreds,
-                passkeysUpdatedAt: updatedAt
-              },
-              { merge: true }
-            );
-            firestoreSaved = true;
-          } catch (fsErr: any) {
-            console.warn(`[Passkeys] Firestore users sync failed for ${uid}:`, fsErr?.message || fsErr);
+    const tasks: Array<Promise<void>> = [];
+
+    // 0. Sync to dedicated Supabase `public.user_passkeys` table
+    if (sb && hasServiceRole) {
+      tasks.push(
+        (async () => {
+          const deleteIds = Array.isArray(opts?.deleteCredentialIds) ? opts!.deleteCredentialIds : [];
+          let anyTableOk = false;
+          for (const delId of deleteIds) {
+            const ok = await deletePasskeyFromSupabaseTable(sb, hasServiceRole, delId);
+            if (ok) anyTableOk = true;
           }
-        }
+          if (sanitizedCreds.length > 0) {
+            const ok = await upsertPasskeysInSupabaseTable(sb, hasServiceRole, sanitizedCreds);
+            if (ok) anyTableOk = true;
+          }
+          if (anyTableOk) tableSaved = true;
+        })()
+      );
+    }
 
-        // 2. Supabase Auth user_metadata.passkeys (only for UUID auth users when service key is configured)
-        if (canUseSbAdmin && UUID_REGEX.test(uid)) {
-          try {
-            const { data: existing } = await sb.auth.admin.getUserById(uid).catch(() => ({ data: null }));
-            if (existing?.user) {
-              const prevMeta = existing.user.user_metadata || {};
-              const { error: updErr } = await sb.auth.admin.updateUserById(uid, {
-                user_metadata: {
-                  ...prevMeta,
-                  passkeys: sanitizedCreds
-                }
-              });
-              if (!updErr) {
-                supabaseSaved = true;
-              } else {
-                console.warn(`[Passkeys] Supabase metadata update failed for ${uid}:`, updErr.message);
-              }
+    for (const uid of uniqueIds) {
+      tasks.push(
+        (async () => {
+          // 1. Firestore users/{uid}
+          if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(uid)) {
+            try {
+              const userRef = firestoreDoc(serverFirestore, "users", uid);
+              await firestoreSetDoc(
+                userRef,
+                {
+                  passkeys: sanitizedCreds,
+                  passkeysUpdatedAt: updatedAt
+                },
+                { merge: true }
+              );
+              firestoreSaved = true;
+            } catch (fsErr: any) {
+              console.warn(`[Passkeys] Firestore users sync failed for ${uid}:`, fsErr?.message || fsErr);
             }
-          } catch (sbErr: any) {
-            console.warn(`[Passkeys] Supabase metadata sync failed for ${uid}:`, sbErr?.message || sbErr);
           }
-        }
-      })
-    );
 
-    return { firestoreSaved, supabaseSaved };
+          // 2. Supabase Auth user_metadata.passkeys (only for UUID auth users when service key is configured)
+          if (canUseSbAdmin && UUID_REGEX.test(uid)) {
+            try {
+              const { data: existing } = await sb.auth.admin.getUserById(uid).catch(() => ({ data: null }));
+              if (existing?.user) {
+                const prevMeta = existing.user.user_metadata || {};
+                const { error: updErr } = await sb.auth.admin.updateUserById(uid, {
+                  user_metadata: {
+                    ...prevMeta,
+                    passkeys: sanitizedCreds
+                  }
+                });
+                if (!updErr) {
+                  supabaseSaved = true;
+                } else {
+                  console.warn(`[Passkeys] Supabase metadata update failed for ${uid}:`, updErr.message);
+                }
+              }
+            } catch (sbErr: any) {
+              console.warn(`[Passkeys] Supabase metadata sync failed for ${uid}:`, sbErr?.message || sbErr);
+            }
+          }
+        })()
+      );
+    }
+
+    await Promise.all(tasks);
+
+    return { tableSaved, firestoreSaved, supabaseSaved };
   }
 
   async function findPasskeyForLogin(credentialId: string, userHandleBase64Url?: string): Promise<PasskeyRecord | null> {
-    // 1. Check local disk cache first
+    const sb = getServerSupabase();
+    const hasServiceRole = hasValidSupabaseServiceRoleKey();
+
+    // 1. Check dedicated Supabase `public.user_passkeys` table first (stateless Cloud Run authoritative store)
+    const tableMatch = await findPasskeyByCredentialIdInSupabaseTable(sb, hasServiceRole, credentialId);
+    if (tableMatch) {
+      const localCreds = loadPasskeyCredentials();
+      savePasskeyCredentials(mergePasskeyRecords(localCreds, [tableMatch]));
+      return tableMatch;
+    }
+
+    // 2. Check local disk cache
     const localCreds = loadPasskeyCredentials();
     const localMatch = localCreds.find((c) => c.id === credentialId);
     if (localMatch) return localMatch;
 
-    // 2. Recover via WebAuthn discoverable userHandle -> userId from Firestore / Supabase
+    // 3. Recover via WebAuthn discoverable userHandle -> userId from Firestore / Supabase
     const decodedUserId = decodeBase64UrlToUtf8(userHandleBase64Url);
     if (decodedUserId) {
       const candidateSet = new Set<string>([decodedUserId]);
@@ -11739,25 +11861,36 @@ Knowledge Base & Service Details:
             (clean10.length === 10 && c.userPhone?.includes(clean10)) ||
             c.userId === cleanIdent
         );
-        // Also check Firestore phone/email lookup index if local disk cache is cold (stateless Cloud Run instance)
-        if (userCreds.length === 0 && serverFirestore) {
+        // Also check Supabase `user_passkeys` table + Firestore lookup index if local disk cache is cold
+        if (userCreds.length === 0) {
           try {
             const lookupSet = new Set<string>();
+            const extraEmails: string[] = [];
+            const extraPhones: string[] = [];
             if (clean10.length === 10 && /^[6-9]\d{9}$/.test(clean10)) {
               lookupSet.add(`uid_${clean10}`);
-              const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", clean10));
-              const linkedUid = pSnap.exists() ? extractLinkedUserIdFromIndexDoc(pSnap.data()) : "";
-              if (linkedUid) lookupSet.add(linkedUid);
-            } else if (cleanIdent.includes("@")) {
-              for (const eKey of getEmailIndexLookupKeys(cleanIdent)) {
-                if (!FIRESTORE_DOC_ID_REGEX.test(eKey)) continue;
-                const eSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_email", eKey));
-                const linkedUid = eSnap.exists() ? extractLinkedUserIdFromIndexDoc(eSnap.data()) : "";
+              extraPhones.push(clean10);
+              if (serverFirestore) {
+                const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", clean10));
+                const linkedUid = pSnap.exists() ? extractLinkedUserIdFromIndexDoc(pSnap.data()) : "";
                 if (linkedUid) lookupSet.add(linkedUid);
               }
+            } else if (cleanIdent.includes("@")) {
+              extraEmails.push(cleanIdent);
+              if (serverFirestore) {
+                for (const eKey of getEmailIndexLookupKeys(cleanIdent)) {
+                  if (!FIRESTORE_DOC_ID_REGEX.test(eKey)) continue;
+                  const eSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_email", eKey));
+                  const linkedUid = eSnap.exists() ? extractLinkedUserIdFromIndexDoc(eSnap.data()) : "";
+                  if (linkedUid) lookupSet.add(linkedUid);
+                }
+              }
             }
-            if (lookupSet.size > 0) {
-              userCreds = await loadUserPasskeysFromCloud(Array.from(lookupSet));
+            if (lookupSet.size > 0 || extraEmails.length > 0 || extraPhones.length > 0) {
+              userCreds = await loadUserPasskeysFromCloud(Array.from(lookupSet), {
+                emails: extraEmails,
+                phones: extraPhones
+              });
             }
           } catch {}
         }
@@ -12021,10 +12154,22 @@ Knowledge Base & Service Details:
       }
 
       const { rpID, isNativeAndroid } = getWebAuthnRpConfig(req);
-      const allowedSet = new Set(actor.allowedUserIds);
-      const localCreds = loadPasskeyCredentials().filter((c) => allowedSet.has(c.userId));
-      const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
-      const existingCreds = mergePasskeyRecords(cloudCreds, actor.sbUserPasskeys, localCreds);
+      const localCreds = filterPasskeysForOwner(loadPasskeyCredentials(), {
+        allowedUserIds: actor.allowedUserIds,
+        verifiedEmails: actor.verifiedEmails,
+        verifiedPhones: actor.verifiedPhones
+      });
+      const cloudDetailed = await loadUserPasskeysFromCloudDetailed(actor.allowedUserIds, {
+        emails: actor.verifiedEmails,
+        phones: actor.verifiedPhones
+      });
+      const existingCreds = mergeAuthoritativePasskeySources({
+        tableCreds: cloudDetailed.tableCreds,
+        firestoreCreds: cloudDetailed.firestoreCreds,
+        adminMetaCreds: cloudDetailed.adminMetaCreds,
+        jwtMetaCreds: actor.sbUserPasskeys,
+        localCreds
+      });
 
       const cleanName = String(fullName || "Customer").trim();
       const cleanEmailOrPhone = email || phone || `Customer-${String(userId).slice(0, 6)}`;
@@ -12111,44 +12256,56 @@ Knowledge Base & Service Details:
 
       const { credential } = verification.registrationInfo;
       const allCreds = loadPasskeyCredentials();
-      const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
+      const ownerScope = {
+        allowedUserIds: actor.allowedUserIds,
+        verifiedEmails: actor.verifiedEmails,
+        verifiedPhones: actor.verifiedPhones
+      };
+      const cloudDetailed = await loadUserPasskeysFromCloudDetailed(actor.allowedUserIds, {
+        emails: actor.verifiedEmails,
+        phones: actor.verifiedPhones
+      });
 
       const nowIso = new Date().toISOString();
       const validatedDeviceName = sanitizePasskeyDeviceName(deviceName);
+      const resolvedEmail = email || actor.verifiedEmails[0] || undefined;
+      const resolvedPhone = phone || (actor.verifiedPhones[0] ? `+91${actor.verifiedPhones[0]}` : undefined);
       const newCred = sanitizePasskeyRecordForStorage({
         id: credential.id,
         publicKey: Buffer.from(credential.publicKey).toString("base64url"),
         userId: String(userId),
         userName: fullName || "Customer",
-        userEmail: email || undefined,
-        userPhone: phone || undefined,
+        userEmail: resolvedEmail,
+        userPhone: resolvedPhone,
         counter: credential.counter,
         transports: (response.response as any)?.transports || credential.transports || ["internal"],
         deviceName: validatedDeviceName.valid ? validatedDeviceName.name : "My Device",
         createdAt: nowIso,
-        lastUsedAt: nowIso
+        lastUsedAt: nowIso,
+        updatedAt: nowIso
       });
 
       if (!newCred) {
         return res.status(500).json({ success: false, error: "Failed to serialize passkey credential." });
       }
 
-      const allowedSet = new Set(actor.allowedUserIds);
       const nextAll = mergePasskeyRecords(allCreds, [newCred]);
       savePasskeyCredentials(nextAll);
 
-      const mergedUserCreds = mergePasskeyRecords(
-        cloudCreds,
-        actor.sbUserPasskeys,
-        nextAll.filter((x) => allowedSet.has(x.userId)),
-        [newCred]
-      );
+      const existingUserCreds = mergeAuthoritativePasskeySources({
+        tableCreds: cloudDetailed.tableCreds,
+        firestoreCreds: cloudDetailed.firestoreCreds,
+        adminMetaCreds: cloudDetailed.adminMetaCreds,
+        jwtMetaCreds: actor.sbUserPasskeys,
+        localCreds: filterPasskeysForOwner(allCreds, ownerScope)
+      });
+      const mergedUserCreds = mergePasskeyRecords(existingUserCreds, [newCred]);
       const persistTargetIds = Array.from(
         new Set([userId, ...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
       );
       const persistResult = await persistUserPasskeysToCloud(persistTargetIds, mergedUserCreds);
-      if (!persistResult.firestoreSaved && !persistResult.supabaseSaved) {
-        console.warn("[Passkeys] Warning: passkey saved locally but neither Firestore nor Supabase persisted it for", persistTargetIds);
+      if (!persistResult.tableSaved && !persistResult.firestoreSaved && !persistResult.supabaseSaved) {
+        console.warn("[Passkeys] Warning: passkey saved locally but no cloud store persisted it for", persistTargetIds);
       }
 
       writeAuditLog(req, {
@@ -12179,7 +12336,7 @@ Knowledge Base & Service Details:
     }
   });
 
-  // 5. List Passkeys for User (merges local disk cache + Firestore + Supabase metadata across all linked owner IDs)
+  // 5. List Passkeys for User (merges Supabase table + Firestore + Supabase metadata across all linked owner IDs)
   app.get("/api/auth/passkey/list", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const actor = await resolveAuthenticatedPasskeyActor(req);
@@ -12191,15 +12348,33 @@ Knowledge Base & Service Details:
       return res.status(403).json({ success: false, error: "Forbidden." });
     }
 
-    const allowedSet = new Set(actor.allowedUserIds);
+    const ownerScope = {
+      allowedUserIds: actor.allowedUserIds,
+      verifiedEmails: actor.verifiedEmails,
+      verifiedPhones: actor.verifiedPhones
+    };
     const allLocal = loadPasskeyCredentials();
-    const localCreds = allLocal.filter((c) => allowedSet.has(c.userId));
-    const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
-    const mergedCreds = mergePasskeyRecords(cloudCreds, actor.sbUserPasskeys, localCreds);
+    const localCreds = filterPasskeysForOwner(allLocal, ownerScope);
+    const cloudDetailed = await loadUserPasskeysFromCloudDetailed(actor.allowedUserIds, {
+      emails: actor.verifiedEmails,
+      phones: actor.verifiedPhones
+    });
+    const mergedCreds = mergeAuthoritativePasskeySources({
+      tableCreds: cloudDetailed.tableCreds,
+      firestoreCreds: cloudDetailed.firestoreCreds,
+      adminMetaCreds: cloudDetailed.adminMetaCreds,
+      jwtMetaCreds: actor.sbUserPasskeys,
+      localCreds
+    });
 
-    // Hydrate local cache if cloud had records missing from this container's ephemeral disk
-    if (mergedCreds.length > localCreds.length) {
-      savePasskeyCredentials(mergePasskeyRecords(allLocal, mergedCreds));
+    // Hydrate local cache from authoritative cloud state (and purge deleted passkeys from stale local cache)
+    const ownerIdsOnDisk = new Set(localCreds.map((c) => c.id));
+    const nonOwnerLocal = allLocal.filter((c) => !ownerIdsOnDisk.has(c.id));
+    if (
+      mergedCreds.length !== localCreds.length ||
+      mergedCreds.some((c, i) => localCreds[i]?.deviceName !== c.deviceName || localCreds[i]?.id !== c.id)
+    ) {
+      savePasskeyCredentials(mergePasskeyRecords(nonOwnerLocal, mergedCreds));
     }
 
     const userCreds = mergedCreds.map(({ id, deviceName, createdAt, lastUsedAt }) => ({
@@ -12211,7 +12386,7 @@ Knowledge Base & Service Details:
     return res.json({ success: true, credentials: userCreds });
   });
 
-  // 6. Delete Passkey (removes from local disk cache + Firestore + Supabase metadata across all linked owner IDs)
+  // 6. Delete Passkey (removes from local disk cache + Supabase table + Firestore + Supabase metadata across all linked owner IDs)
   app.delete("/api/auth/passkey/:id", async (req, res) => {
     const actor = await resolveAuthenticatedPasskeyActor(req);
     if (!actor.authenticated) {
@@ -12223,26 +12398,38 @@ Knowledge Base & Service Details:
       return res.status(403).json({ success: false, error: "You can only delete your own passkeys." });
     }
 
-    const allowedSet = new Set(actor.allowedUserIds);
+    const ownerScope = {
+      allowedUserIds: actor.allowedUserIds,
+      verifiedEmails: actor.verifiedEmails,
+      verifiedPhones: actor.verifiedPhones
+    };
     const allCreds = loadPasskeyCredentials();
+    const ownerLocalCreds = filterPasskeysForOwner(allCreds, ownerScope);
+    const ownerLocalIds = new Set(ownerLocalCreds.map((c) => c.id));
     const matched = allCreds.find((c) => c.id === id);
-    if (matched && !allowedSet.has(matched.userId)) {
+    if (matched && !ownerLocalIds.has(matched.id)) {
       return res.status(403).json({ success: false, error: "You can only delete your own passkeys." });
     }
 
     const nextAll = allCreds.filter((c) => c.id !== id);
     savePasskeyCredentials(nextAll);
 
-    const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
-    const nextUserCreds = mergePasskeyRecords(
-      cloudCreds,
-      actor.sbUserPasskeys,
-      nextAll.filter((c) => allowedSet.has(c.userId))
-    ).filter((c) => c.id !== id);
+    const cloudDetailed = await loadUserPasskeysFromCloudDetailed(actor.allowedUserIds, {
+      emails: actor.verifiedEmails,
+      phones: actor.verifiedPhones
+    });
+    const currentUserCreds = mergeAuthoritativePasskeySources({
+      tableCreds: cloudDetailed.tableCreds,
+      firestoreCreds: cloudDetailed.firestoreCreds,
+      adminMetaCreds: cloudDetailed.adminMetaCreds,
+      jwtMetaCreds: actor.sbUserPasskeys,
+      localCreds: ownerLocalCreds
+    });
+    const nextUserCreds = currentUserCreds.filter((c) => c.id !== id);
     const persistTargetIds = Array.from(
       new Set([...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
     );
-    await persistUserPasskeysToCloud(persistTargetIds, nextUserCreds);
+    await persistUserPasskeysToCloud(persistTargetIds, nextUserCreds, { deleteCredentialIds: [id] });
 
     writeAuditLog(req, {
       actorType: "customer",
@@ -12258,7 +12445,7 @@ Knowledge Base & Service Details:
     return res.json({ success: true, message: "Passkey removed." });
   });
 
-  // 7. Rename Passkey (updates deviceName in local cache + Firestore + Supabase metadata across all linked owner IDs)
+  // 7. Rename Passkey (updates deviceName + updatedAt in local cache + Supabase table + Firestore + Supabase metadata across all linked owner IDs)
   app.patch("/api/auth/passkey/:id", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
@@ -12281,28 +12468,41 @@ Knowledge Base & Service Details:
         return res.status(400).json({ success: false, error: validated.error || "Invalid passkey name." });
       }
 
-      const allowedSet = new Set(actor.allowedUserIds);
+      const ownerScope = {
+        allowedUserIds: actor.allowedUserIds,
+        verifiedEmails: actor.verifiedEmails,
+        verifiedPhones: actor.verifiedPhones
+      };
       const allCreds = loadPasskeyCredentials();
+      const ownerLocalCreds = filterPasskeysForOwner(allCreds, ownerScope);
+      const ownerLocalIds = new Set(ownerLocalCreds.map((c) => c.id));
       const localMatch = allCreds.find((c) => c.id === id);
-      if (localMatch && !allowedSet.has(localMatch.userId)) {
+      if (localMatch && !ownerLocalIds.has(localMatch.id)) {
         return res.status(403).json({ success: false, error: "You can only rename your own passkeys." });
       }
 
-      const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
-      const mergedUserCreds = mergePasskeyRecords(
-        cloudCreds,
-        actor.sbUserPasskeys,
-        allCreds.filter((x) => allowedSet.has(x.userId))
-      );
+      const cloudDetailed = await loadUserPasskeysFromCloudDetailed(actor.allowedUserIds, {
+        emails: actor.verifiedEmails,
+        phones: actor.verifiedPhones
+      });
+      const mergedUserCreds = mergeAuthoritativePasskeySources({
+        tableCreds: cloudDetailed.tableCreds,
+        firestoreCreds: cloudDetailed.firestoreCreds,
+        adminMetaCreds: cloudDetailed.adminMetaCreds,
+        jwtMetaCreds: actor.sbUserPasskeys,
+        localCreds: ownerLocalCreds
+      });
 
       const targetCred = mergedUserCreds.find((c) => c.id === id);
       if (!targetCred) {
         return res.status(404).json({ success: false, error: "Passkey not found." });
       }
 
+      const nowIso = new Date().toISOString();
       const updatedCred = sanitizePasskeyRecordForStorage({
         ...targetCred,
-        deviceName: validated.name
+        deviceName: validated.name,
+        updatedAt: nowIso
       });
       if (!updatedCred) {
         return res.status(500).json({ success: false, error: "Failed to update passkey record." });
