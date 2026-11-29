@@ -11,6 +11,7 @@ import {
   mergeAuthoritativePasskeySources,
   mergePasskeyRecords,
   normalizeAndroidCredentialOptions,
+  resolvePasskeyPersistTargetIds,
   sanitizePasskeyDeviceName,
   sanitizePasskeyRecordForStorage,
   shouldRetryPasskeyWithFallbackToken
@@ -332,5 +333,17 @@ test('filterPasskeysForOwner matches linked userId, verified email, and verified
     ['c2', 'c1']
   );
 });
+
+test('resolvePasskeyPersistTargetIds deduplicates linked actor IDs and preserves original credential owner ID', () => {
+  const targets = resolvePasskeyPersistTargetIds({
+    allowedUserIds: ['google-uuid-1', 'uid_9876543210', '  '],
+    supabaseAuthUserId: 'google-uuid-1',
+    credentialUserId: 'legacy-phone-uuid'
+  });
+  assert.deepEqual(targets, ['google-uuid-1', 'uid_9876543210', 'legacy-phone-uuid']);
+
+  assert.deepEqual(resolvePasskeyPersistTargetIds({}), []);
+});
+
 
 

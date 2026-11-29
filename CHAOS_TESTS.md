@@ -176,3 +176,20 @@ curl -s http://localhost:3000/electrical | grep -o '"@type":"ItemList"'
 # Expectation: og:type="product", product:price:amount & product:retailer_item_id present; /electrical emits ItemList schema
 ```
 
+## 26. Test Passkey Rename Auth Guard & Input Validation
+```bash
+# 1. Unauthenticated rename attempt must return 401
+curl -i -X PATCH http://localhost:3000/api/auth/passkey/cred-test-1 \
+  -H "Content-Type: application/json" \
+  -d '{"deviceName":"Hacked Name"}'
+# Expectation: HTTP/1.1 401 Unauthorized
+
+# 2. Authenticated empty or >60 char rename must return 400
+curl -i -X PATCH http://localhost:3000/api/auth/passkey/cred-test-1 \
+  -H "Authorization: Bearer <VALID_USER_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"deviceName":"   "}'
+# Expectation: HTTP/1.1 400 Bad Request with {"success":false,"error":"Passkey name cannot be empty."}
+```
+
+

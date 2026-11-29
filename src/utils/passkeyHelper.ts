@@ -781,5 +781,32 @@ export function mergeAuthoritativePasskeySources(sources: {
   return mergePasskeyRecords(sources.jwtMetaCreds || [], sources.localCreds || []);
 }
 
+/**
+ * Builds the deduplicated list of cloud owner IDs (Firestore `users/{uid}` and Supabase Auth UUIDs)
+ * that should be synced when renaming or deleting a passkey, including the credential's original `userId`
+ * when matched via linked verified email or phone.
+ */
+export function resolvePasskeyPersistTargetIds(params: {
+  allowedUserIds?: string[] | null;
+  supabaseAuthUserId?: string | null;
+  credentialUserId?: string | null;
+}): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw?: string | null) => {
+    const clean = String(raw || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  for (const id of params.allowedUserIds || []) {
+    add(id);
+  }
+  add(params.supabaseAuthUserId);
+  add(params.credentialUserId);
+  return out;
+}
+
+
 
 

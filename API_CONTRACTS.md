@@ -168,4 +168,17 @@
   }
   ```
 
+## 15. Passkey Management (`GET /api/auth/passkey/list`, `PATCH /api/auth/passkey/:id`, `DELETE /api/auth/passkey/:id`)
+- **Auth**: Verified customer Bearer token (Supabase JWT or SmartRun server session token) or `smartrun_session` httpOnly cookie. Unauthenticated requests return `401`. Cross-account attempts return `403`.
+- **Headers**: `Cache-Control: no-store, no-cache, must-revalidate`
+- **GET `/api/auth/passkey/list`**:
+  - **Response (`200 OK`)**: `{"success": true, "credentials": [{"id": "base64url", "deviceName": "My Personal Pixel 9", "createdAt": "ISO", "lastUsedAt": "ISO"}]}`
+- **PATCH `/api/auth/passkey/:id`**:
+  - **Request Payload**: `{"deviceName": "My Personal Pixel 9"}` (1–60 chars after control-char stripping & whitespace normalization; empty/overlong returns `400`).
+  - **Response (`200 OK`)**: `{"success": true, "message": "Passkey name updated.", "credential": {"id": "base64url", "deviceName": "My Personal Pixel 9", "createdAt": "ISO", "lastUsedAt": "ISO"}}`
+  - **Persistence**: Syncs updated `deviceName` + `updatedAt` across Supabase `public.user_passkeys`, Firestore `users/{uid}.passkeys` (including original linked credential `userId`), Supabase Auth `user_metadata.passkeys`, and local cache, plus writes `auth.passkey_rename` audit log.
+- **DELETE `/api/auth/passkey/:id`**:
+  - **Response (`200 OK`)**: `{"success": true, "message": "Passkey removed."}`
+
+
 

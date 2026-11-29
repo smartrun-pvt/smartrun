@@ -46,6 +46,7 @@ import {
   mergeAuthoritativePasskeySources,
   mergePasskeyRecords,
   normalizeAndroidCredentialOptions,
+  resolvePasskeyPersistTargetIds,
   resolveWebAuthnRpConfig,
   sanitizePasskeyDeviceName,
   sanitizePasskeyRecordForStorage
@@ -12425,10 +12426,13 @@ Knowledge Base & Service Details:
       jwtMetaCreds: actor.sbUserPasskeys,
       localCreds: ownerLocalCreds
     });
+    const targetDeletedCred = currentUserCreds.find((c) => c.id === id) || matched || null;
     const nextUserCreds = currentUserCreds.filter((c) => c.id !== id);
-    const persistTargetIds = Array.from(
-      new Set([...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
-    );
+    const persistTargetIds = resolvePasskeyPersistTargetIds({
+      allowedUserIds: actor.allowedUserIds,
+      supabaseAuthUserId: actor.supabaseAuthUserId,
+      credentialUserId: targetDeletedCred?.userId
+    });
     await persistUserPasskeysToCloud(persistTargetIds, nextUserCreds, { deleteCredentialIds: [id] });
 
     writeAuditLog(req, {
@@ -12518,9 +12522,11 @@ Knowledge Base & Service Details:
         mergedUserCreds.filter((c) => c.id !== id),
         [updatedCred]
       );
-      const persistTargetIds = Array.from(
-        new Set([...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
-      );
+      const persistTargetIds = resolvePasskeyPersistTargetIds({
+        allowedUserIds: actor.allowedUserIds,
+        supabaseAuthUserId: actor.supabaseAuthUserId,
+        credentialUserId: targetCred.userId
+      });
       await persistUserPasskeysToCloud(persistTargetIds, nextUserCreds);
 
       writeAuditLog(req, {

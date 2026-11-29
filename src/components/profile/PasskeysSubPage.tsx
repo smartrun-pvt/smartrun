@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Fingerprint, KeyRound, Plus, Trash2, CheckCircle2, AlertCircle, Loader2, Laptop, Smartphone, Pencil, Check, X } from 'lucide-react';
 import { UserProfile } from '../../types';
 import { apiUrl } from '../../lib/apiBase';
@@ -40,7 +40,9 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
+  const [renameError, setRenameError] = useState<string | null>(null);
   const [isSavingRename, setIsSavingRename] = useState(false);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
 
   const userId = userProfile?.id || '';
   const isNativeApp = isNativePhoneApp();
@@ -82,10 +84,10 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     return { primary: supabaseToken || serverToken || null, fallback: null };
   };
 
-  const sendPasskeyRequestWithToken = (
+  const sendPasskeyRequestWithToken = async (
     path: string,
     token: string | null,
-    init: { method?: string; body?: Record<string, any> } = {}
+    init: { method?: string; body?: Record<string, any>; timeoutMs?: number } = {}
   ): Promise<Response> => {
     const headers: Record<string, string> = {};
     if (init.body !== undefined) {
@@ -94,12 +96,21 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
     }
-    return fetch(apiUrl(path), {
-      method: init.method || 'GET',
-      credentials: isNativeApp ? 'omit' : 'include',
-      headers,
-      body: init.body !== undefined ? JSON.stringify(init.body) : undefined
-    });
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller
+      ? window.setTimeout(() => controller.abort(), init.timeoutMs ?? 15000)
+      : null;
+    try {
+      return await fetch(apiUrl(path), {
+        method: init.method || 'GET',
+        credentials: isNativeApp ? 'omit' : 'include',
+        headers,
+        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+        signal: controller?.signal
+      });
+    } finally {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+    }
   };
 
   // Sends passkey API requests without custom CORS preflight headers (platform goes in JSON body)
@@ -366,6 +377,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
   // Delete a passkey (inline two-tap confirmation — avoids blocked window.confirm in WebView/iframes)
   const handleDeletePasskey = async (id: string) => {
     if (confirmDeleteId !== id) {
+      cancelRenamePasskey();
       setConfirmDeleteId(id);
       return;
     }
@@ -401,15 +413,22 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
 
   // Start inline renaming of a saved passkey
   const startRenamePasskey = (pk: PasskeyItem) => {
+    if (isSavingRename) return;
     setConfirmDeleteId(null);
     setMessage(null);
+    setRenameError(null);
     setEditingId(pk.id);
     setEditingName(pk.deviceName || 'Saved Passkey');
+    window.requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
   };
 
   const cancelRenamePasskey = () => {
     setEditingId(null);
     setEditingName('');
+    setRenameError(null);
   };
 
   // Save custom name for a saved passkey
@@ -417,7 +436,8 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     if (isSavingRename) return;
     const validated = sanitizePasskeyDeviceName(editingName);
     if (!validated.valid) {
-      setMessage({ type: 'error', text: validated.error || 'Please enter a valid passkey name.' });
+      setRenameError(validated.error || 'Please enter a valid passkey name.');
+      renameInputRef.current?.focus();
       return;
     }
 
@@ -427,6 +447,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     }
 
     setIsSavingRename(true);
+    setRenameError(null);
     setMessage(null);
     try {
       const renamePath = userId
@@ -460,7 +481,12 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
       cancelRenamePasskey();
       supabase.auth.refreshSession().catch(() => {});
     } catch (err: any) {
-      setMessage({ type: 'error', text: err?.message || 'Failed to rename passkey.' });
+      const errText =
+        err?.name === 'AbortError'
+          ? 'Request timed out while saving. Please try again.'
+          : err?.message || 'Failed to rename passkey.';
+      setRenameError(errText);
+      setMessage({ type: 'error', text: errText });
     } finally {
       setIsSavingRename(false);
     }
@@ -559,116 +585,159 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
                 const isMobile = pk.deviceName?.toLowerCase().includes('android') || pk.deviceName?.toLowerCase().includes('iphone');
                 const isEditing = editingId === pk.id;
                 const displayName = pk.deviceName || 'Saved Passkey';
+                const trimmedLen = editingName.trim().length;
                 return (
                   <div
                     key={pk.id}
                     data-passkey-id={pk.id}
-                    className="p-3.5 sm:p-4 flex items-center justify-between gap-2.5 sm:gap-3 hover:bg-slate-50/50 transition-colors"
+                    className={`p-3.5 sm:p-4 transition-colors ${isEditing ? 'bg-slate-50/80' : 'hover:bg-slate-50/50'}`}
                   >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <div className="w-9 h-9 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-700 shrink-0">
-                        {isMobile ? <Smartphone className="w-4.5 h-4.5" /> : <Laptop className="w-4.5 h-4.5" />}
-                      </div>
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleSaveRename(pk);
+                        }}
+                        className="space-y-2.5"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-xl bg-white border border-slate-200 flex items-center justify-center text-slate-700 shrink-0">
+                            {isMobile ? <Smartphone className="w-4.5 h-4.5" /> : <Laptop className="w-4.5 h-4.5" />}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <label
+                              htmlFor={`passkey-name-input-${pk.id}`}
+                              className="block text-[11px] font-semibold text-slate-600 mb-1"
+                            >
+                              Rename passkey
+                            </label>
+                            <input
+                              ref={renameInputRef}
+                              id={`passkey-name-input-${pk.id}`}
+                              type="text"
+                              value={editingName}
+                              onChange={(e) => {
+                                setEditingName(e.target.value);
+                                if (renameError) setRenameError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  cancelRenamePasskey();
+                                }
+                              }}
+                              maxLength={MAX_PASSKEY_NAME_LENGTH}
+                              autoFocus
+                              disabled={isSavingRename}
+                              placeholder="e.g. My Phone, Work Laptop"
+                              aria-label="Passkey name"
+                              aria-invalid={Boolean(renameError)}
+                              className={`w-full px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 bg-white border rounded-xl focus:outline-none focus:ring-2 disabled:opacity-60 ${
+                                renameError
+                                  ? 'border-red-400 focus:ring-red-500/15 focus:border-red-500'
+                                  : 'border-slate-300 focus:ring-slate-900/15 focus:border-slate-900'
+                              }`}
+                            />
+                          </div>
+                        </div>
 
-                      {isEditing ? (
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            handleSaveRename(pk);
-                          }}
-                          className="min-w-0 flex-1 flex items-center gap-1.5"
-                        >
-                          <input
-                            type="text"
-                            value={editingName}
-                            onChange={(e) => setEditingName(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Escape') {
-                                e.preventDefault();
-                                cancelRenamePasskey();
-                              }
-                            }}
-                            maxLength={MAX_PASSKEY_NAME_LENGTH}
-                            autoFocus
-                            disabled={isSavingRename}
-                            placeholder="e.g. My Phone, Work Laptop"
-                            aria-label="Passkey name"
-                            className="min-w-0 flex-1 px-2.5 py-1.5 text-xs sm:text-sm font-semibold text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 disabled:opacity-60"
-                          />
-                          <button
-                            type="submit"
-                            disabled={isSavingRename}
-                            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-slate-900 hover:bg-black text-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
-                            title="Save name"
-                            aria-label="Save passkey name"
-                          >
-                            {isSavingRename ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <Check className="w-4 h-4 stroke-[2.5]" />
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={cancelRenamePasskey}
-                            disabled={isSavingRename}
-                            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
-                            title="Cancel rename"
-                            aria-label="Cancel rename"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        </form>
-                      ) : (
-                        <div className="min-w-0 flex-1">
-                          <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">{displayName}</p>
-                          <p className="text-[11px] text-slate-500 truncate tabular-nums">
-                            Added: {new Date(pk.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                        {renameError && (
+                          <p role="alert" className="text-[11px] font-semibold text-red-600 pl-11.5">
+                            {renameError}
                           </p>
-                        </div>
-                      )}
-                    </div>
+                        )}
 
-                    {!isEditing && (
-                      confirmDeleteId === pk.id ? (
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleDeletePasskey(pk.id)}
-                            className="px-2.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition-colors cursor-pointer"
-                          >
-                            Remove
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors cursor-pointer"
-                          >
-                            Cancel
-                          </button>
+                        <div className="flex items-center justify-between gap-2 pl-11.5">
+                          <span className="text-[11px] text-slate-400 tabular-nums">
+                            {trimmedLen}/{MAX_PASSKEY_NAME_LENGTH}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={cancelRenamePasskey}
+                              disabled={isSavingRename}
+                              className="min-h-[34px] px-3 py-1.5 inline-flex items-center justify-center gap-1 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                              title="Cancel rename"
+                              aria-label="Cancel rename"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Cancel</span>
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={isSavingRename}
+                              className="min-h-[34px] px-3.5 py-1.5 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                              title="Save passkey name"
+                              aria-label="Save passkey name"
+                            >
+                              {isSavingRename ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                              )}
+                              <span>{isSavingRename ? 'Saving...' : 'Save'}</span>
+                            </button>
+                          </div>
                         </div>
-                      ) : (
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => startRenamePasskey(pk)}
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer shrink-0"
-                            title="Rename passkey"
-                            aria-label={`Rename ${displayName}`}
-                          >
-                            <Pencil className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeletePasskey(pk.id)}
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors cursor-pointer shrink-0"
-                            title="Remove passkey"
-                            aria-label={`Remove ${displayName}`}
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                      </form>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2.5 sm:gap-3">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div className="w-9 h-9 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-700 shrink-0">
+                            {isMobile ? <Smartphone className="w-4.5 h-4.5" /> : <Laptop className="w-4.5 h-4.5" />}
+                          </div>
+
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">{displayName}</p>
+                            <p className="text-[11px] text-slate-500 truncate tabular-nums">
+                              Added: {new Date(pk.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                            </p>
+                          </div>
                         </div>
-                      )
+
+                        {confirmDeleteId === pk.id ? (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePasskey(pk.id)}
+                              className="px-2.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition-colors cursor-pointer"
+                            >
+                              Remove
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => startRenamePasskey(pk)}
+                              disabled={isSavingRename}
+                              data-action="edit-passkey"
+                              className="min-h-[36px] px-2.5 py-1.5 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 hover:text-slate-900 border border-slate-200/80 rounded-xl transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                              title="Edit passkey name"
+                              aria-label={`Edit ${displayName}`}
+                            >
+                              <Pencil className="w-3.5 h-3.5 shrink-0" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePasskey(pk.id)}
+                              className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors cursor-pointer shrink-0"
+                              title="Remove passkey"
+                              aria-label={`Remove ${displayName}`}
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
                 );
