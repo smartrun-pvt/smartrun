@@ -71,8 +71,7 @@ import {
   DEFAULT_VISIBLE_RECAPTCHA_CONTAINER_ID,
   shouldEscalateToVisibleRecaptcha,
   canSubmitWithVisibleRecaptcha,
-  detectMobileKeyboardOpen,
-  shouldHideAndroidKeyboardExtras,
+  computeMobileCardKeyboardLayout,
   type RecaptchaDisplayMode,
   type RecaptchaWidgetStatus
 } from '../utils/firebaseAuthDomain';
@@ -260,8 +259,18 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     return () => clearInterval(interval);
   }, [otpCooldown]);
 
-  // Track whether mobile virtual keyboard is active to keep logo and inputs in view
+  // Track real phone soft keyboard viewport shrink so:
+  // - On Web (desktop or mobile preview without a physical keyboard), Google/Passkey/Agree always stay visible.
+  // - On a real phone when the soft keyboard opens, ONLY the white card shifts so Sign In sits above the
+  //   keyboard while Google/Passkey/Agree rest physically underneath the keyboard (never removed on web).
   const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
+  const [cardTranslateY, setCardTranslateY] = useState(0);
+  const [tuckedExtrasHeight, setTuckedExtrasHeight] = useState(0);
+  const loginCardRef = useRef<HTMLDivElement>(null);
+  const primaryFormRef = useRef<HTMLFormElement>(null);
+  const extrasContainerRef = useRef<HTMLDivElement>(null);
+  const authStepRef = useRef<AuthStep>(authStep);
+  authStepRef.current = authStep;
   const baselineViewportHeightRef = useRef<number>(
     typeof window !== 'undefined' ? window.innerHeight : 0
   );
@@ -270,6 +279,21 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
   );
   const isInputFocusedRef = useRef(false);
   const hadViewportShrinkRef = useRef(false);
+
+  const measureExtrasTuckHeight = () => {
+    const cardEl = loginCardRef.current;
+    const formEl = primaryFormRef.current;
+    const extrasEl = extrasContainerRef.current;
+    if (!cardEl || !formEl || !extrasEl || authStepRef.current !== 'primary') {
+      return 0;
+    }
+    const formRect = formEl.getBoundingClientRect();
+    const extrasRect = extrasEl.getBoundingClientRect();
+    const cardPadBottom = parseFloat(window.getComputedStyle(cardEl).paddingBottom) || 24;
+    // Exact distance from 16px below the Sign In button to the bottom of the extras + card padding.
+    // Using formRect & extrasRect is invariant under translateY and immune to card max-height clamping.
+    return Math.max(0, Math.round(extrasRect.bottom - formRect.bottom + cardPadBottom - 16));
+  };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -302,35 +326,33 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       }
 
       const baseline = baselineViewportHeightRef.current;
-      const heightDrop = baseline - currentHeight;
-      const isViewportShrunk =
-        width < 640 && baseline > 0 && (heightDrop >= 120 || currentHeight < baseline * 0.82);
+      const layout = computeMobileCardKeyboardLayout({
+        viewportWidth: width,
+        windowInnerHeight: innerH,
+        visualViewportHeight: vvH,
+        baselineHeight: baseline,
+        extrasHeight: measureExtrasTuckHeight(),
+        authStep: authStepRef.current,
+      });
 
-      if (isViewportShrunk) {
+      if (layout.isRealPhoneKeyboardOpen) {
         hadViewportShrinkRef.current = true;
         setIsKeyboardOpen(true);
+        setCardTranslateY(layout.cardTranslateY);
+        setTuckedExtrasHeight(layout.tuckedExtrasHeight);
         return;
       }
 
-      // If viewport previously shrank for Android adjustResize keyboard and just expanded back
-      // (e.g. user pressed system keyboard-dismiss button), close keyboard state immediately.
       if (hadViewportShrinkRef.current) {
         hadViewportShrinkRef.current = false;
         isInputFocusedRef.current = false;
-        setIsKeyboardOpen(false);
-        return;
       }
-
-      setIsKeyboardOpen(
-        detectMobileKeyboardOpen({
-          viewportWidth: width,
-          windowInnerHeight: innerH,
-          visualViewportHeight: vvH,
-          baselineHeight: baseline,
-          isInputFocused: isInputFocusedRef.current,
-        })
-      );
+      setIsKeyboardOpen(false);
+      setCardTranslateY(0);
+      setTuckedExtrasHeight(0);
     };
+
+    checkViewport();
 
     if (window.visualViewport) {
       window.visualViewport.addEventListener('resize', checkViewport);
@@ -345,7 +367,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       }
       window.removeEventListener('resize', checkViewport);
     };
-  }, []);
+  }, [authStep]);
 
   const isCapacitorNative = typeof window !== 'undefined' && Capacitor.isNativePlatform();
 
@@ -1650,6 +1672,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     resetMessages();
 
     if (!termsAgreed) {
+      try {
+        (document.activeElement as HTMLElement | null)?.blur?.();
+      } catch {}
+      isInputFocusedRef.current = false;
+      setIsKeyboardOpen(false);
+      setCardTranslateY(0);
+      setTuckedExtrasHeight(0);
       setError('Please agree to the Privacy Policy and Terms of Service of SmartRun to continue.');
       return;
     }
@@ -1757,21 +1786,21 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     );
   }
 
-  const hideAndroidKeyboardExtras = shouldHideAndroidKeyboardExtras({
-    isAndroidApp,
-    isKeyboardOpen,
-    authStep,
-  });
+  const mobileCardStyle: React.CSSProperties | undefined =
+    cardTranslateY !== 0 || tuckedExtrasHeight > 0
+      ? {
+          ...(cardTranslateY !== 0 ? { transform: `translateY(${cardTranslateY}px)` } : {}),
+          ...(tuckedExtrasHeight > 0
+            ? { maxHeight: `calc(100dvh - 172px + ${tuckedExtrasHeight}px)` }
+            : {}),
+        }
+      : undefined;
 
   return (
     <div
       data-android-app={isAndroidApp ? 'true' : 'false'}
       data-keyboard-open={isKeyboardOpen ? 'true' : 'false'}
-      className={
-        isAndroidApp
-          ? 'h-[100dvh] bg-[#ffcc00] flex flex-col items-center justify-end relative overflow-hidden overscroll-none'
-          : 'min-h-[100dvh] bg-[linear-gradient(135deg,#ffcc00_0%,#ffcc00_50%,#f8fafc_50%,#f8fafc_100%)] flex flex-col items-center relative overflow-x-hidden overflow-y-auto overscroll-contain'
-      }
+      className="h-[100dvh] sm:h-auto sm:min-h-[100dvh] bg-[#ffcc00] sm:bg-[linear-gradient(135deg,#ffcc00_0%,#ffcc00_50%,#f8fafc_50%,#f8fafc_100%)] flex flex-col items-center justify-end sm:justify-start relative overflow-hidden sm:overflow-x-hidden sm:overflow-y-auto overscroll-none sm:overscroll-contain"
     >
       <SEOHead
         title="Sign In / Register | SmartRun Express Electricals"
@@ -1806,24 +1835,14 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         </button>
       </div>
 
-      {/* Hero Section Background: Instant Native Animated SmartRun Hero (#ffcc00 box, #c1ff72 echo, black bounce wordmark) */}
+      {/* Hero Section Background: Fixed on mobile so only the white card moves up/down while SmartRun stays visible */}
       <LoginHeroBanner isKeyboardOpen={isKeyboardOpen} isAndroidApp={isAndroidApp} />
 
-      {/* Main Login Container */}
+      {/* Main Login Container: Only this card moves up/down over the fixed hero background on mobile */}
       <div
-        className={
-          isAndroidApp
-            ? `relative z-10 mt-auto w-full max-w-none flex-none flex flex-col justify-start bg-white rounded-t-[28px] mb-0 border-t border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] px-6 max-h-[calc(100dvh-185px)] overflow-y-auto transition-all duration-200 ${
-                isKeyboardOpen
-                  ? 'space-y-2 pt-4 pb-3.5'
-                  : 'space-y-3 pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)]'
-              }`
-            : `relative z-10 w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] flex-none flex flex-col justify-start bg-white rounded-t-[28px] sm:rounded-[28px] -mt-5 sm:-mt-5 mb-0 sm:mb-6 xl:mb-8 border-t sm:border border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] sm:shadow-[0_14px_40px_-12px_rgba(15,23,42,0.14)] px-6 sm:px-7 xl:px-8 transition-all duration-300 ${
-                isKeyboardOpen
-                  ? 'space-y-2 pt-4 pb-3.5'
-                  : 'space-y-3 sm:space-y-3.5 xl:space-y-4 pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)] sm:py-6 xl:py-7'
-              }`
-        }
+        ref={loginCardRef}
+        style={mobileCardStyle}
+        className="relative z-10 mt-auto sm:mt-[-20px] w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] flex-none flex flex-col justify-start bg-white rounded-t-[28px] sm:rounded-[28px] mb-0 sm:mb-6 xl:mb-8 border-t sm:border border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] sm:shadow-[0_14px_40px_-12px_rgba(15,23,42,0.14)] px-6 sm:px-7 xl:px-8 max-h-[calc(100dvh-172px)] sm:max-h-none overflow-y-auto sm:overflow-visible transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform space-y-3 sm:space-y-3.5 xl:space-y-4 pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)] sm:py-6 xl:py-7"
       >
 
         {/* Onboarding Subtitle */}
@@ -1861,7 +1880,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
            ========================================================================= */}
         {authStep === 'primary' && (
           <div className="space-y-3.5">
-            <form onSubmit={handlePrimarySubmit} className="space-y-4">
+            <form ref={primaryFormRef} onSubmit={handlePrimarySubmit} className="space-y-4">
               {/* Field 1: Mobile Number or Email */}
               <div>
                 <label className="block text-xs font-bold text-slate-800 tracking-wider mb-1">
@@ -1882,20 +1901,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                     }
                     placeholder="10-digit mobile number or email"
                     value={identifier}
-                    onFocus={(e) => {
+                    onFocus={() => {
                       isInputFocusedRef.current = true;
-                      if (window.innerWidth < 640) setIsKeyboardOpen(true);
-                      if (!isAndroidApp) {
-                        e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
-                      }
                     }}
                     onBlur={() => {
                       setTimeout(() => {
                         if (document.activeElement?.tagName !== 'INPUT') {
                           isInputFocusedRef.current = false;
-                          if (!hadViewportShrinkRef.current) {
-                            setIsKeyboardOpen(false);
-                          }
                         }
                       }, 200);
                     }}
@@ -2010,20 +2022,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                         pattern="[0-9]*"
                         placeholder="Enter 6-digit OTP"
                         value={otpCode}
-                        onFocus={(e) => {
+                        onFocus={() => {
                           isInputFocusedRef.current = true;
-                          if (window.innerWidth < 640) setIsKeyboardOpen(true);
-                          if (!isAndroidApp) {
-                            e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
-                          }
                         }}
                         onBlur={() => {
                           setTimeout(() => {
                             if (document.activeElement?.tagName !== 'INPUT') {
                               isInputFocusedRef.current = false;
-                              if (!hadViewportShrinkRef.current) {
-                                setIsKeyboardOpen(false);
-                              }
                             }
                           }, 200);
                         }}
@@ -2110,20 +2115,13 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                         type={showPassword ? 'text' : 'password'}
                         placeholder="••••••••"
                         value={password}
-                        onFocus={(e) => {
+                        onFocus={() => {
                           isInputFocusedRef.current = true;
-                          if (window.innerWidth < 640) setIsKeyboardOpen(true);
-                          if (!isAndroidApp) {
-                            e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
-                          }
                         }}
                         onBlur={() => {
                           setTimeout(() => {
                             if (document.activeElement?.tagName !== 'INPUT') {
                               isInputFocusedRef.current = false;
-                              if (!hadViewportShrinkRef.current) {
-                                setIsKeyboardOpen(false);
-                              }
                             }
                           }, 200);
                         }}
@@ -2305,8 +2303,8 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
               </button>
             </form>
 
-            {!hideAndroidKeyboardExtras && (
-              <>
+            {/* Always rendered in DOM: always shown on Web, and tucked physically under the phone keyboard on mobile */}
+            <div ref={extrasContainerRef} data-login-keyboard-extras="true">
                 {/* DIVIDER: "Or continue with" in middle with compact small lines on both sides */}
                 <div className="flex items-center justify-center my-2 gap-2.5">
                   <div className="w-10 sm:w-14 h-[1px] bg-slate-200" />
@@ -2363,12 +2361,9 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                     )}
                   </button>
                 </div>
-              </>
-            )}
 
-            {/* USER CONSENT & PRIVACY AGREEMENT */}
-            {(!hideAndroidKeyboardExtras || !termsAgreed) && (
-            <div className="mt-3.5 w-full flex justify-center">
+                {/* USER CONSENT & PRIVACY AGREEMENT */}
+                <div className="mt-3.5 w-full flex justify-center">
               <label
                 htmlFor="terms-agreed-tick"
                 className="inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-[13px] leading-normal text-slate-700 cursor-pointer select-none"
@@ -2415,7 +2410,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 </span>
               </label>
             </div>
-            )}
+            </div>
           </div>
         )}
 

@@ -655,3 +655,111 @@ export function shouldHideAndroidKeyboardExtras(params: {
   return Boolean(params.isAndroidApp && params.isKeyboardOpen && params.authStep === 'primary');
 }
 
+/**
+ * On any mobile viewport (< 640px, both Android app and mobile web) where the soft
+ * keyboard is open on the primary login step, hides Google, Passkey, and the Terms
+ * agreement line beneath the keyboard so only the typing area and Sign In button
+ * sit above the keyboard while keeping the SmartRun hero text visible.
+ */
+export function shouldHideMobileKeyboardExtras(params: {
+  isKeyboardOpen: boolean;
+  authStep: string;
+}): boolean {
+  return Boolean(params.isKeyboardOpen && params.authStep === 'primary');
+}
+
+/**
+ * Computes the vertical keyboard inset (in px) when a mobile browser uses an overlay
+ * keyboard (visualViewport.height shrinks while window.innerHeight stays unchanged).
+ * Returns 0 on desktop (>= 640px) or when Android adjustResize already shrank innerHeight.
+ */
+export function computeMobileKeyboardInset(params: {
+  viewportWidth: number;
+  windowInnerHeight: number;
+  visualViewportHeight?: number | null;
+}): number {
+  if (params.viewportWidth >= 640) {
+    return 0;
+  }
+  const innerH = Math.max(0, Number(params.windowInnerHeight) || 0);
+  const vvH =
+    typeof params.visualViewportHeight === 'number' && params.visualViewportHeight > 0
+      ? params.visualViewportHeight
+      : innerH;
+  const inset = innerH - vvH;
+  return inset >= 100 ? Math.round(inset) : 0;
+}
+
+export interface MobileCardKeyboardLayout {
+  isRealPhoneKeyboardOpen: boolean;
+  /** Positive px shifts the card down under an adjustResize keyboard edge;
+   *  negative px lifts the card above an overlay keyboard while tucking extras under it. */
+  cardTranslateY: number;
+  /** Additional max-height allowance (px) when bottom extras sit tucked below the keyboard edge */
+  tuckedExtrasHeight: number;
+}
+
+/**
+ * Computes mobile login card positioning so:
+ * - On Web (desktop or mobile preview where no physical soft keyboard shrinks the viewport),
+ *   Google, Passkey, and the Terms agreement line are ALWAYS visible on screen (0px shift).
+ * - On a real phone when the soft keyboard opens (actual viewport shrink >= 120px or < 82% baseline),
+ *   the card stays anchored so the Sign In button sits cleanly above the keyboard while the
+ *   Google, Passkey, and Agree section rests physically tucked beneath the keyboard edge.
+ */
+export function computeMobileCardKeyboardLayout(params: {
+  viewportWidth: number;
+  windowInnerHeight: number;
+  visualViewportHeight?: number | null;
+  baselineHeight: number;
+  extrasHeight: number;
+  authStep: string;
+}): MobileCardKeyboardLayout {
+  if (params.viewportWidth >= 640) {
+    return { isRealPhoneKeyboardOpen: false, cardTranslateY: 0, tuckedExtrasHeight: 0 };
+  }
+
+  const innerH = Math.max(0, Number(params.windowInnerHeight) || 0);
+  const vvH =
+    typeof params.visualViewportHeight === 'number' && params.visualViewportHeight > 0
+      ? params.visualViewportHeight
+      : innerH;
+  const currentHeight = Math.min(innerH || vvH, vvH || innerH);
+  const baseline = Math.max(Number(params.baselineHeight) || 0, currentHeight);
+
+  const heightDrop = baseline > 0 ? baseline - currentHeight : 0;
+  const isRealPhoneKeyboardOpen =
+    baseline > 0 && (heightDrop >= 120 || currentHeight < baseline * 0.82);
+
+  if (!isRealPhoneKeyboardOpen) {
+    return { isRealPhoneKeyboardOpen: false, cardTranslateY: 0, tuckedExtrasHeight: 0 };
+  }
+
+  const overlayInset = computeMobileKeyboardInset({
+    viewportWidth: params.viewportWidth,
+    windowInnerHeight: innerH,
+    visualViewportHeight: vvH,
+  });
+
+  const safeExtras = params.authStep === 'primary' ? Math.max(0, Math.round(Number(params.extrasHeight) || 0)) : 0;
+
+  if (overlayInset > 0) {
+    // Overlay keyboard (mobile browser): lift card only enough to place Sign In above the keyboard
+    // while leaving Google, Passkey & Agree physically underneath the keyboard.
+    const liftPx = Math.max(0, overlayInset - safeExtras);
+    return {
+      isRealPhoneKeyboardOpen: true,
+      cardTranslateY: liftPx > 0 ? -liftPx : 0,
+      tuckedExtrasHeight: safeExtras,
+    };
+  }
+
+  // adjustResize keyboard (Android APK / Chrome resize): push the bottom extras section down
+  // beneath the resized bottom edge so Sign In sits right above the keyboard and extras hide under it.
+  return {
+    isRealPhoneKeyboardOpen: true,
+    cardTranslateY: safeExtras,
+    tuckedExtrasHeight: safeExtras,
+  };
+}
+

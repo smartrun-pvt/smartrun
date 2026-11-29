@@ -31,6 +31,9 @@ import {
   resolveVerifyOtpStrategy,
   detectMobileKeyboardOpen,
   shouldHideAndroidKeyboardExtras,
+  shouldHideMobileKeyboardExtras,
+  computeMobileKeyboardInset,
+  computeMobileCardKeyboardLayout,
 } from './firebaseAuthDomain';
 import { extractOtpDigits } from './otpAutofill';
 import { resolveWebAuthnRpConfig } from './passkeyHelper';
@@ -582,6 +585,86 @@ test('detectMobileKeyboardOpen handles Android WebView adjustResize and shouldHi
       authStep: 'primary',
     }),
     false
+  );
+
+  // Mobile keyboard extras (Google, Passkey, Terms) hide whenever mobile keyboard is open on primary step
+  assert.equal(
+    shouldHideMobileKeyboardExtras({ isKeyboardOpen: true, authStep: 'primary' }),
+    true
+  );
+  assert.equal(
+    shouldHideMobileKeyboardExtras({ isKeyboardOpen: false, authStep: 'primary' }),
+    false
+  );
+  assert.equal(
+    shouldHideMobileKeyboardExtras({ isKeyboardOpen: true, authStep: 'forgot' }),
+    false
+  );
+
+  // Overlay keyboard inset lifts only the card on mobile browsers; 0 on desktop or adjustResize
+  assert.equal(
+    computeMobileKeyboardInset({ viewportWidth: 390, windowInnerHeight: 844, visualViewportHeight: 484 }),
+    360
+  );
+  assert.equal(
+    computeMobileKeyboardInset({ viewportWidth: 390, windowInnerHeight: 484, visualViewportHeight: 484 }),
+    0
+  );
+  assert.equal(
+    computeMobileKeyboardInset({ viewportWidth: 1024, windowInnerHeight: 900, visualViewportHeight: 500 }),
+    0
+  );
+
+  // Web mobile preview (no real keyboard viewport shrink): never hide or shift Google/Passkey/Agree
+  assert.deepEqual(
+    computeMobileCardKeyboardLayout({
+      viewportWidth: 390,
+      windowInnerHeight: 844,
+      visualViewportHeight: 844,
+      baselineHeight: 844,
+      extrasHeight: 152,
+      authStep: 'primary',
+    }),
+    { isRealPhoneKeyboardOpen: false, cardTranslateY: 0, tuckedExtrasHeight: 0 }
+  );
+
+  // Real phone adjustResize keyboard: shifts bottom extras down beneath the keyboard edge
+  assert.deepEqual(
+    computeMobileCardKeyboardLayout({
+      viewportWidth: 390,
+      windowInnerHeight: 480,
+      visualViewportHeight: 480,
+      baselineHeight: 844,
+      extrasHeight: 152,
+      authStep: 'primary',
+    }),
+    { isRealPhoneKeyboardOpen: true, cardTranslateY: 152, tuckedExtrasHeight: 152 }
+  );
+
+  // Real phone overlay keyboard: lifts card only enough to place Sign In above keyboard, tucking extras under it
+  assert.deepEqual(
+    computeMobileCardKeyboardLayout({
+      viewportWidth: 390,
+      windowInnerHeight: 844,
+      visualViewportHeight: 480,
+      baselineHeight: 844,
+      extrasHeight: 152,
+      authStep: 'primary',
+    }),
+    { isRealPhoneKeyboardOpen: true, cardTranslateY: -212, tuckedExtrasHeight: 152 }
+  );
+
+  // Desktop (>= 640px): always 0 shift
+  assert.deepEqual(
+    computeMobileCardKeyboardLayout({
+      viewportWidth: 1280,
+      windowInnerHeight: 500,
+      visualViewportHeight: 500,
+      baselineHeight: 800,
+      extrasHeight: 152,
+      authStep: 'primary',
+    }),
+    { isRealPhoneKeyboardOpen: false, cardTranslateY: 0, tuckedExtrasHeight: 0 }
   );
 });
 

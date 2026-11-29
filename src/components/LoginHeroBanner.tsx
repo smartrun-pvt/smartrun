@@ -16,24 +16,13 @@ export const LoginHeroBanner: React.FC<LoginHeroBannerProps> = ({
       id="login-hero-canva-bg"
       aria-label="SmartRun"
       data-fixed-android-hero={isAndroidApp ? 'true' : 'false'}
-      className={
-        isAndroidApp
-          ? 'fixed top-0 left-0 right-0 z-0 w-full pointer-events-none select-none overflow-hidden bg-[#ffcc00] flex items-start justify-center opacity-100'
-          : `w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] relative z-0 pointer-events-none select-none overflow-hidden bg-[#ffcc00] sm:rounded-b-3xl transition-[min-height,height,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] flex items-center justify-center ${
-              isKeyboardOpen
-                ? 'flex-1 min-h-[112px] sm:flex-none sm:min-h-0 sm:h-[120px] opacity-85'
-                : 'flex-1 min-h-[190px] sm:flex-none sm:min-h-0 sm:h-[clamp(215px,calc(100dvh-330px),440px)] xl:h-[clamp(260px,calc(100dvh-360px),515px)] 2xl:h-[clamp(320px,calc(100dvh-390px),640px)] opacity-100'
-            }`
-      }
+      data-fixed-mobile-hero="true"
+      className="fixed inset-0 z-0 sm:relative sm:inset-auto w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] pointer-events-none select-none overflow-hidden bg-[#ffcc00] sm:rounded-b-3xl flex items-start sm:items-center justify-center opacity-100 sm:h-[clamp(215px,calc(100dvh-330px),440px)] xl:h-[clamp(260px,calc(100dvh-360px),515px)] 2xl:h-[clamp(320px,calc(100dvh-390px),640px)]"
     >
       <div
-        className={
-          isAndroidApp
-            ? 'w-full flex items-center justify-center px-4 pt-[max(calc(var(--safe-area-top,0px)+84px),116px)] pb-6'
-            : `w-full flex items-center justify-center px-4 transition-all duration-300 ${
-                isKeyboardOpen ? 'pt-10 pb-6 sm:pt-3 sm:pb-4' : 'pt-24 pb-4 sm:pt-20 sm:pb-4 xl:pt-28 xl:pb-6 2xl:pt-36 2xl:pb-6'
-              }`
-        }
+        className={`w-full flex items-center justify-center px-4 pt-[max(calc(var(--safe-area-top,0px)+72px),96px)] pb-6 sm:pt-20 sm:pb-4 xl:pt-28 xl:pb-6 2xl:pt-36 2xl:pb-6 ${
+          isKeyboardOpen ? '' : ''
+        }`}
       >
         <div className="relative inline-flex items-center justify-center">
           {/* Echo Layer 2 (Canva Echo offset: 20 secondary trail in #c1ff72) */}
