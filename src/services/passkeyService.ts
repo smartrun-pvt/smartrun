@@ -23,7 +23,10 @@ import type {
 } from '@simplewebauthn/browser';
 import { Capacitor } from '@capacitor/core';
 import { isNativePhoneApp } from '../utils/platformDetection';
-import { normalizeAndroidCredentialOptions } from '../utils/passkeyHelper';
+import {
+  normalizeAndroidCredentialOptions,
+  normalizePasskeyCredentialResponse
+} from '../utils/passkeyHelper';
 
 interface NativePasskeyBridge {
   isSupported?: () => boolean;
@@ -73,20 +76,15 @@ function ensureNativeCallbackRegistered(): void {
         typeof payloadJson === 'string' ? JSON.parse(payloadJson) : payloadJson;
 
       if (payload?.success && payload.responseJson) {
-        const parsedResponse =
+        const rawParsed =
           typeof payload.responseJson === 'string'
             ? JSON.parse(payload.responseJson)
             : payload.responseJson;
 
-        // Ensure standard SimpleWebAuthn optional fields exist
-        if (parsedResponse && typeof parsedResponse === 'object') {
-          if (!parsedResponse.clientExtensionResults) {
-            parsedResponse.clientExtensionResults = {};
-          }
-          if (!parsedResponse.type) {
-            parsedResponse.type = 'public-key';
-          }
-        }
+        const parsedResponse =
+          rawParsed && typeof rawParsed === 'object'
+            ? normalizePasskeyCredentialResponse(rawParsed)
+            : rawParsed;
         pending.resolve(parsedResponse);
       } else {
         const err: any = new Error(

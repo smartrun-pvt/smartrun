@@ -681,7 +681,6 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
             const userName = verifyData.profile?.name || verifyData.profile?.full_name || 'Customer';
             const userEmail = verifyData.profile?.email || verifyData.user?.email || '';
             onAuthSuccess(userPhone, userName, userEmail, verifyData.user);
-            navigate(getPostAuthRedirect(), { replace: true });
           } else if (verifyData?.error) {
             setError(verifyData.error);
           }
@@ -791,6 +790,44 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     }
   };
 
+  const fetchPasskeyJsonWithTimeout = async (
+    path: string,
+    body: Record<string, unknown>,
+    timeoutMs = 18_000
+  ): Promise<{ res: Response; data: any }> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let didTimeout = false;
+    const timeoutId = controller
+      ? window.setTimeout(() => {
+          didTimeout = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+    try {
+      const res = await fetch(apiUrl(path), {
+        method: 'POST',
+        credentials: isNativeApp ? 'omit' : 'include',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(body),
+        signal: controller?.signal
+      });
+      const data = await res.json().catch(() => null);
+      return { res, data };
+    } catch (fetchErr: any) {
+      if (didTimeout || fetchErr?.name === 'AbortError') {
+        const timeoutErr: any = new Error('Passkey server request timed out.');
+        timeoutErr.name = 'TimeoutError';
+        timeoutErr.code = 'NETWORK_TIMEOUT';
+        throw timeoutErr;
+      }
+      throw fetchErr;
+    } finally {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+    }
+  };
+
   // --- 1B. PASSKEY SIGN IN (WEB BROWSER + NATIVE ANDROID CREDENTIAL MANAGER) ---
   const handlePasskeySignIn = async () => {
     if (!termsAgreed) {
@@ -808,20 +845,12 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
 
       // 1. Fetch passkey login options (send platform in JSON body to avoid cross-origin custom-header CORS blocks on Android WebView)
       const trimmedIdentifier = identifier.trim();
-      const res = await fetch(apiUrl('/api/auth/passkey/login-options'), {
-        method: 'POST',
-        credentials: isNativeApp ? 'omit' : 'include',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          identifier: trimmedIdentifier || undefined,
-          platform: platformTag
-        })
+      const { res, data } = await fetchPasskeyJsonWithTimeout('/api/auth/passkey/login-options', {
+        identifier: trimmedIdentifier || undefined,
+        platform: platformTag
       });
-      const data = await res.json().catch(() => null);
-      if (!data || !data.success || !data.options) {
-        throw new Error(data?.error || 'Failed to start passkey sign in.');
+      if (!res.ok || !data || !data.success || !data.options) {
+        throw new Error(data?.error || `Failed to start passkey sign in (HTTP ${res.status}).`);
       }
 
       // 2. Open biometric / security key prompt (Browser WebAuthn or Android Credential Manager)
@@ -842,21 +871,14 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       }
 
       // 3. Verify passkey on server
-      const verifyRes = await fetch(apiUrl('/api/auth/passkey/login-verify'), {
-        method: 'POST',
-        credentials: isNativeApp ? 'omit' : 'include',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          response: authResp,
-          challengeToken: data.challengeToken,
-          platform: platformTag
-        })
+      const { res: verifyRes, data: verifyData } = await fetchPasskeyJsonWithTimeout('/api/auth/passkey/login-verify', {
+        response: authResp,
+        challengeToken: data.challengeToken,
+        identifier: trimmedIdentifier || undefined,
+        platform: platformTag
       });
 
-      const verifyData = await verifyRes.json().catch(() => null);
-      if (verifyData && verifyData.success && verifyData.user) {
+      if (verifyRes.ok && verifyData && verifyData.success && verifyData.user) {
         if (verifyData.sessionToken) {
           setServerAuthToken(verifyData.sessionToken);
         }
@@ -874,22 +896,24 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
         if (finalPhone && (!finalEmail || finalEmail.includes('@girirajpower.internal'))) {
           try {
             const clean10 = finalPhone.replace(/\D/g, '').slice(-10);
-            const rRes = await fetch(apiUrl('/api/auth/resolve-phone-user'), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ phone: clean10 })
-            });
-            const rData = await rRes.json().catch(() => null);
+            const { data: rData } = await fetchPasskeyJsonWithTimeout(
+              '/api/auth/resolve-phone-user',
+              { phone: clean10 },
+              6_000
+            );
             if (rData?.profile?.email && !rData.profile.email.includes('@girirajpower.internal')) {
               finalEmail = rData.profile.email;
             }
           } catch {}
         }
 
+        // onAuthSuccess flushes auth state and navigates directly to the target route
         onAuthSuccess(finalPhone, finalName, finalEmail, verifyData.user);
-        navigate(getPostAuthRedirect(), { replace: true });
       } else {
-        setError(verifyData?.error || 'Passkey verification failed. Please try again or use another login method.');
+        setError(
+          verifyData?.error ||
+            `Passkey verification failed${verifyRes.status ? ` (HTTP ${verifyRes.status})` : ''}. Please try again or use another login method.`
+        );
       }
     } catch (e: any) {
       const formatted = formatPasskeyError(e, {

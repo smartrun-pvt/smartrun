@@ -72,6 +72,9 @@ public class MainActivity extends BridgeActivity {
     private volatile boolean isActivityResumed = false;
     private final ExecutorService passkeyExecutor = Executors.newSingleThreadExecutor();
     private volatile CancellationSignal activePasskeyCancellationSignal = null;
+    private String pendingPasskeyRequestId = null;
+    private JSONObject pendingPasskeyPayload = null;
+    private String lastDeliveredPasskeyRequestId = null;
 
     private static final Pattern OTP_HASH_PATTERN = Pattern.compile("#(\\d{6})\\b");
     private static final Pattern OTP_KEYWORD_PATTERN =
@@ -249,11 +252,15 @@ public class MainActivity extends BridgeActivity {
                     dispatchPasskeyError(requestId, "ActivityUnavailable", "App is closing. Please try again.", null, true, false, "USER_CANCELLED");
                     return;
                 }
+                if (optionsJson == null || optionsJson.trim().isEmpty()) {
+                    dispatchPasskeyError(requestId, "InvalidOptions", "Missing passkey registration options.", null, false, false, "INVALID_OPTIONS");
+                    return;
+                }
                 try {
                     cancelActivePasskeyRequest();
                     CredentialManager credentialManager = CredentialManager.create(MainActivity.this);
                     CreatePublicKeyCredentialRequest request = new CreatePublicKeyCredentialRequest(optionsJson);
-                    CancellationSignal cancellationSignal = new CancellationSignal();
+                    final CancellationSignal cancellationSignal = new CancellationSignal();
                     activePasskeyCancellationSignal = cancellationSignal;
 
                     credentialManager.createCredentialAsync(
@@ -264,7 +271,9 @@ public class MainActivity extends BridgeActivity {
                         new CredentialManagerCallback<CreateCredentialResponse, CreateCredentialException>() {
                             @Override
                             public void onResult(@NonNull CreateCredentialResponse result) {
-                                activePasskeyCancellationSignal = null;
+                                if (activePasskeyCancellationSignal == cancellationSignal) {
+                                    activePasskeyCancellationSignal = null;
+                                }
                                 try {
                                     if (result instanceof CreatePublicKeyCredentialResponse) {
                                         String regJson = ((CreatePublicKeyCredentialResponse) result).getRegistrationResponseJson();
@@ -287,7 +296,9 @@ public class MainActivity extends BridgeActivity {
 
                             @Override
                             public void onError(@NonNull CreateCredentialException e) {
-                                activePasskeyCancellationSignal = null;
+                                if (activePasskeyCancellationSignal == cancellationSignal) {
+                                    activePasskeyCancellationSignal = null;
+                                }
                                 boolean isCancelled = e instanceof CreateCredentialCancellationException;
                                 String domError = null;
                                 String code = isCancelled ? "USER_CANCELLED" : null;
@@ -328,6 +339,10 @@ public class MainActivity extends BridgeActivity {
                     dispatchPasskeyError(requestId, "ActivityUnavailable", "App is closing. Please try again.", null, true, false, "USER_CANCELLED");
                     return;
                 }
+                if (optionsJson == null || optionsJson.trim().isEmpty()) {
+                    dispatchPasskeyError(requestId, "InvalidOptions", "Missing passkey sign-in options.", null, false, false, "INVALID_OPTIONS");
+                    return;
+                }
                 try {
                     cancelActivePasskeyRequest();
                     CredentialManager credentialManager = CredentialManager.create(MainActivity.this);
@@ -335,7 +350,7 @@ public class MainActivity extends BridgeActivity {
                     GetCredentialRequest request = new GetCredentialRequest.Builder()
                         .addCredentialOption(publicKeyOption)
                         .build();
-                    CancellationSignal cancellationSignal = new CancellationSignal();
+                    final CancellationSignal cancellationSignal = new CancellationSignal();
                     activePasskeyCancellationSignal = cancellationSignal;
 
                     credentialManager.getCredentialAsync(
@@ -346,7 +361,9 @@ public class MainActivity extends BridgeActivity {
                         new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
                             @Override
                             public void onResult(@NonNull GetCredentialResponse result) {
-                                activePasskeyCancellationSignal = null;
+                                if (activePasskeyCancellationSignal == cancellationSignal) {
+                                    activePasskeyCancellationSignal = null;
+                                }
                                 try {
                                     Credential credential = result.getCredential();
                                     if (credential instanceof PublicKeyCredential) {
@@ -370,7 +387,9 @@ public class MainActivity extends BridgeActivity {
 
                             @Override
                             public void onError(@NonNull GetCredentialException e) {
-                                activePasskeyCancellationSignal = null;
+                                if (activePasskeyCancellationSignal == cancellationSignal) {
+                                    activePasskeyCancellationSignal = null;
+                                }
                                 boolean isCancelled = e instanceof GetCredentialCancellationException;
                                 boolean noCredential = e instanceof NoCredentialException;
                                 String domError = null;
@@ -449,22 +468,64 @@ public class MainActivity extends BridgeActivity {
 
     private void deliverPasskeyCallbackToWebView(@NonNull String requestId, @NonNull JSONObject payload) {
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (requestId.equals(lastDeliveredPasskeyRequestId)) {
+                return;
+            }
+            // If Android paused MainActivity while showing the biometric/Password Manager sheet,
+            // queue delivery until onResume() so WebView JS & fetch stack are active, with a
+            // 350ms fallback in case the overlay closes without firing a full resume cycle.
+            if (!isActivityResumed || getBridge() == null || getBridge().getWebView() == null) {
+                pendingPasskeyRequestId = requestId;
+                pendingPasskeyPayload = payload;
+                View decor = getWindow() != null ? getWindow().getDecorView() : null;
+                if (decor != null) {
+                    decor.postDelayed(() -> flushPendingPasskeyCallback(), 350L);
+                }
+                return;
+            }
+            evaluatePasskeyCallbackJs(requestId, payload);
+        });
+    }
+
+    private void flushPendingPasskeyCallback() {
+        runOnUiThread(() -> {
+            if (pendingPasskeyRequestId == null || pendingPasskeyPayload == null) {
+                return;
+            }
             if (isFinishing() || isDestroyed() || getBridge() == null || getBridge().getWebView() == null) {
                 return;
             }
-            try {
-                String safeRequestId = JSONObject.quote(requestId);
-                String safePayload = JSONObject.quote(payload.toString());
-                String js =
-                    "(function(){" +
-                    "  window.__SMARTRUN_LAST_RESUME_TS__=Date.now();" +
-                    "  if (typeof window.__smartrunPasskeyCallback === 'function') {" +
-                    "    window.__smartrunPasskeyCallback(" + safeRequestId + ", " + safePayload + ");" +
-                    "  }" +
-                    "})();";
-                getBridge().getWebView().evaluateJavascript(js, null);
-            } catch (Throwable ignored) {}
+            final String reqId = pendingPasskeyRequestId;
+            final JSONObject pay = pendingPasskeyPayload;
+            pendingPasskeyRequestId = null;
+            pendingPasskeyPayload = null;
+            evaluatePasskeyCallbackJs(reqId, pay);
         });
+    }
+
+    private void evaluatePasskeyCallbackJs(@NonNull String requestId, @NonNull JSONObject payload) {
+        if (requestId.equals(lastDeliveredPasskeyRequestId)) {
+            return;
+        }
+        if (isFinishing() || isDestroyed() || getBridge() == null || getBridge().getWebView() == null) {
+            return;
+        }
+        lastDeliveredPasskeyRequestId = requestId;
+        try {
+            String safeRequestId = JSONObject.quote(requestId);
+            String safePayload = JSONObject.quote(payload.toString());
+            String js =
+                "(function(){" +
+                "  window.__SMARTRUN_LAST_RESUME_TS__=Date.now();" +
+                "  if (typeof window.__smartrunPasskeyCallback === 'function') {" +
+                "    window.__smartrunPasskeyCallback(" + safeRequestId + ", " + safePayload + ");" +
+                "  }" +
+                "})();";
+            getBridge().getWebView().evaluateJavascript(js, null);
+        } catch (Throwable ignored) {}
     }
 
     @SuppressWarnings("deprecation")
@@ -863,6 +924,16 @@ public class MainActivity extends BridgeActivity {
             });
         }
 
+        // Flush any passkey Credential Manager callback captured before onResume() completed
+        if (pendingPasskeyRequestId != null && pendingPasskeyPayload != null) {
+            View decorForPasskey = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decorForPasskey != null) {
+                decorForPasskey.postDelayed(() -> flushPendingPasskeyCallback(), 80L);
+            } else {
+                flushPendingPasskeyCallback();
+            }
+        }
+
         // Flush any SMS OTP captured via ActivityResult before onResume() completed
         if (pendingSmsOtpMessage != null) {
             final String msgToDispatch = pendingSmsOtpMessage;
@@ -894,6 +965,8 @@ public class MainActivity extends BridgeActivity {
     public void onDestroy() {
         isActivityResumed = false;
         pendingSmsOtpMessage = null;
+        pendingPasskeyRequestId = null;
+        pendingPasskeyPayload = null;
         cancelActivePasskeyRequest();
         try {
             passkeyExecutor.shutdownNow();

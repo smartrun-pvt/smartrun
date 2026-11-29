@@ -11,6 +11,7 @@ import {
   mergeAuthoritativePasskeySources,
   mergePasskeyRecords,
   normalizeAndroidCredentialOptions,
+  normalizePasskeyCredentialResponse,
   resolvePasskeyPersistTargetIds,
   sanitizePasskeyDeviceName,
   sanitizePasskeyRecordForStorage,
@@ -344,6 +345,56 @@ test('resolvePasskeyPersistTargetIds deduplicates linked actor IDs and preserves
 
   assert.deepEqual(resolvePasskeyPersistTargetIds({}), []);
 });
+
+test('normalizePasskeyCredentialResponse normalizes missing rawId, base64 padding, and empty/null userHandle from Android Credential Manager', () => {
+  const normalized = normalizePasskeyCredentialResponse({
+    id: 'Ab+Cd/Ef==',
+    response: {
+      clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0==',
+      authenticatorData: 'SZYN+5Yg/0==',
+      signature: 'MEUCIQ==',
+      userHandle: null,
+    },
+  } as any);
+
+  assert.equal(normalized.id, 'Ab-Cd_Ef');
+  assert.equal(normalized.rawId, 'Ab-Cd_Ef');
+  assert.equal(normalized.type, 'public-key');
+  assert.deepEqual(normalized.clientExtensionResults, {});
+  assert.equal(normalized.response.clientDataJSON, 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0');
+  assert.equal(normalized.response.authenticatorData, 'SZYN-5Yg_0');
+  assert.equal(normalized.response.signature, 'MEUCIQ');
+  assert.equal('userHandle' in normalized.response, false);
+});
+
+test('normalizePasskeyCredentialResponse preserves valid base64url userHandle without padding', () => {
+  const normalized = normalizePasskeyCredentialResponse({
+    id: 'cred_123',
+    rawId: 'cred_123==',
+    type: 'public-key',
+    response: {
+      clientDataJSON: 'abc',
+      authenticatorData: 'def',
+      signature: 'ghi',
+      userHandle: 'dWlkXzk4NzY1NDMyMTA=',
+    },
+  });
+
+  assert.equal(normalized.id, 'cred_123');
+  assert.equal(normalized.rawId, 'cred_123');
+  assert.equal(normalized.response.userHandle, 'dWlkXzk4NzY1NDMyMTA');
+});
+
+test('formatPasskeyError surfaces explicit message for NETWORK_TIMEOUT instead of silent cancel', () => {
+  const err = Object.assign(new Error('Passkey server request timed out.'), {
+    name: 'TimeoutError',
+    code: 'NETWORK_TIMEOUT',
+  });
+  const res = formatPasskeyError(err, { isNativeApp: true, mode: 'login', elapsedMs: 18000 });
+  assert.equal(res.isCancelled, false);
+  assert.ok(res.message && res.message.toLowerCase().includes('timed out'));
+});
+
 
 
 

@@ -286,6 +286,21 @@ export function formatPasskeyError(
     return { message: null, isCancelled: true };
   }
 
+  // Explicit network / server timeout (distinct from user cancelling biometric prompt)
+  if (
+    code === 'NETWORK_TIMEOUT' ||
+    lowerName === 'timeouterror' ||
+    lowerMsg.includes('timed out') ||
+    lowerMsg.includes('timeout')
+  ) {
+    return {
+      message: isNativeApp
+        ? 'Passkey request timed out while contacting SmartRun servers. Check your internet connection and try again.'
+        : 'Passkey request timed out. Please check your internet connection and try again.',
+      isCancelled: false,
+    };
+  }
+
   // Network / CORS connectivity failure (common when Android WebView cannot reach backend)
   if (
     lowerMsg.includes('failed to fetch') ||
@@ -806,6 +821,61 @@ export function resolvePasskeyPersistTargetIds(params: {
   add(params.credentialUserId);
   return out;
 }
+
+function toBase64UrlNoPad(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+/**
+ * Normalizes WebAuthn / Android Jetpack Credential Manager registration and authentication
+ * JSON payloads so `@simplewebauthn/server` strict checks (`id === rawId`, unpadded base64url,
+ * `type === 'public-key'`, non-null `userHandle`) always succeed across Android OEMs & GMS versions.
+ */
+export function normalizePasskeyCredentialResponse<T extends Record<string, any>>(raw: T): T {
+  if (!raw || typeof raw !== 'object') return raw;
+
+  const copy: Record<string, any> = { ...raw };
+  const normalizedId = toBase64UrlNoPad(copy.id || copy.rawId);
+  if (normalizedId) {
+    copy.id = normalizedId;
+    copy.rawId = normalizedId;
+  } else if (typeof copy.rawId === 'string' && copy.rawId.trim()) {
+    const normalizedRawId = toBase64UrlNoPad(copy.rawId);
+    copy.id = normalizedRawId;
+    copy.rawId = normalizedRawId;
+  }
+
+  if (!copy.type || typeof copy.type !== 'string') {
+    copy.type = 'public-key';
+  }
+  if (!copy.clientExtensionResults || typeof copy.clientExtensionResults !== 'object') {
+    copy.clientExtensionResults = {};
+  }
+
+  if (copy.response && typeof copy.response === 'object') {
+    const resp: Record<string, any> = { ...copy.response };
+    for (const field of ['clientDataJSON', 'authenticatorData', 'signature', 'attestationObject']) {
+      if (typeof resp[field] === 'string' && resp[field].trim()) {
+        resp[field] = toBase64UrlNoPad(resp[field]);
+      }
+    }
+    if (resp.userHandle === null || resp.userHandle === '') {
+      delete resp.userHandle;
+    } else if (typeof resp.userHandle === 'string') {
+      const normalizedHandle = toBase64UrlNoPad(resp.userHandle);
+      if (normalizedHandle) {
+        resp.userHandle = normalizedHandle;
+      } else {
+        delete resp.userHandle;
+      }
+    }
+    copy.response = resp;
+  }
+
+  return copy as T;
+}
+
 
 
 

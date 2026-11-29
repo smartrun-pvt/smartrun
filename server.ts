@@ -23,6 +23,7 @@ import {
   doc as firestoreDoc,
   setDoc as firestoreSetDoc,
   getDoc as firestoreGetDoc,
+  deleteDoc as firestoreDeleteDoc,
   collection as firestoreCollection,
   query as firestoreQuery,
   where as firestoreWhere,
@@ -46,6 +47,7 @@ import {
   mergeAuthoritativePasskeySources,
   mergePasskeyRecords,
   normalizeAndroidCredentialOptions,
+  normalizePasskeyCredentialResponse,
   resolvePasskeyPersistTargetIds,
   resolveWebAuthnRpConfig,
   sanitizePasskeyDeviceName,
@@ -11688,6 +11690,10 @@ Knowledge Base & Service Details:
     return detailed.combined;
   }
 
+  function buildPasskeyFirestoreIndexId(credentialId: string): string {
+    return crypto.createHash("sha256").update(String(credentialId || "").trim()).digest("hex");
+  }
+
   async function persistUserPasskeysToCloud(
     userIdOrIds: string | string[],
     userCreds: PasskeyRecord[],
@@ -11726,6 +11732,35 @@ Knowledge Base & Service Details:
             if (ok) anyTableOk = true;
           }
           if (anyTableOk) tableSaved = true;
+        })()
+      );
+    }
+
+    // 0b. Sync O(1) credential lookup index in Firestore `passkeys_by_id/{sha256(cred.id)}`
+    // so stateless Cloud Run login works even when userHandle is omitted or SQL table isn't migrated yet.
+    if (serverFirestore) {
+      tasks.push(
+        (async () => {
+          const deleteIds = Array.isArray(opts?.deleteCredentialIds) ? opts!.deleteCredentialIds : [];
+          for (const delId of deleteIds) {
+            const cleanDelId = String(delId || "").trim();
+            if (!cleanDelId) continue;
+            try {
+              const indexRef = firestoreDoc(serverFirestore, "passkeys_by_id", buildPasskeyFirestoreIndexId(cleanDelId));
+              await firestoreDeleteDoc(indexRef);
+            } catch (delErr: any) {
+              console.warn(`[Passkeys] Firestore passkeys_by_id delete warning:`, delErr?.message || delErr);
+            }
+          }
+          for (const cred of sanitizedCreds) {
+            try {
+              const indexRef = firestoreDoc(serverFirestore, "passkeys_by_id", buildPasskeyFirestoreIndexId(cred.id));
+              await firestoreSetDoc(indexRef, { ...cred, indexedAt: updatedAt }, { merge: true });
+              firestoreSaved = true;
+            } catch (idxErr: any) {
+              console.warn(`[Passkeys] Firestore passkeys_by_id write warning:`, idxErr?.message || idxErr);
+            }
+          }
         })()
       );
     }
@@ -11782,68 +11817,148 @@ Knowledge Base & Service Details:
     return { tableSaved, firestoreSaved, supabaseSaved };
   }
 
-  async function findPasskeyForLogin(credentialId: string, userHandleBase64Url?: string): Promise<PasskeyRecord | null> {
+  async function findPasskeyForLogin(
+    credentialId: string,
+    userHandleBase64Url?: string,
+    identifierHint?: string
+  ): Promise<PasskeyRecord | null> {
+    const cleanCredId = String(credentialId || "").trim();
+    if (!cleanCredId) return null;
+
     const sb = getServerSupabase();
     const hasServiceRole = hasValidSupabaseServiceRoleKey();
 
-    // 1. Check dedicated Supabase `public.user_passkeys` table first (stateless Cloud Run authoritative store)
-    const tableMatch = await findPasskeyByCredentialIdInSupabaseTable(sb, hasServiceRole, credentialId);
-    if (tableMatch) {
+    const cacheAndBackfill = (matched: PasskeyRecord): PasskeyRecord => {
       const localCreds = loadPasskeyCredentials();
-      savePasskeyCredentials(mergePasskeyRecords(localCreds, [tableMatch]));
-      return tableMatch;
+      savePasskeyCredentials(mergePasskeyRecords(localCreds, [matched]));
+      if (serverFirestore) {
+        const indexRef = firestoreDoc(serverFirestore, "passkeys_by_id", buildPasskeyFirestoreIndexId(matched.id));
+        firestoreSetDoc(indexRef, { ...matched, indexedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+      }
+      return matched;
+    };
+
+    // 1. Check dedicated Supabase `public.user_passkeys` table first (stateless Cloud Run authoritative store)
+    const tableMatch = await findPasskeyByCredentialIdInSupabaseTable(sb, hasServiceRole, cleanCredId);
+    if (tableMatch) {
+      return cacheAndBackfill(tableMatch);
     }
 
-    // 2. Check local disk cache
-    const localCreds = loadPasskeyCredentials();
-    const localMatch = localCreds.find((c) => c.id === credentialId);
-    if (localMatch) return localMatch;
+    // 2. Check stateless Firestore O(1) credential lookup index (`passkeys_by_id/{sha256(credentialId)}`)
+    if (serverFirestore) {
+      try {
+        const idxSnap = await firestoreGetDoc(
+          firestoreDoc(serverFirestore, "passkeys_by_id", buildPasskeyFirestoreIndexId(cleanCredId))
+        );
+        if (idxSnap.exists()) {
+          const indexedCred = sanitizePasskeyRecordForStorage(idxSnap.data() as any);
+          if (indexedCred && indexedCred.id === cleanCredId) {
+            const localCreds = loadPasskeyCredentials();
+            savePasskeyCredentials(mergePasskeyRecords(localCreds, [indexedCred]));
+            return indexedCred;
+          }
+        }
+      } catch (idxErr: any) {
+        console.warn("[Passkeys] Firestore passkeys_by_id lookup warning:", idxErr?.message || idxErr);
+      }
+    }
 
-    // 3. Recover via WebAuthn discoverable userHandle -> userId from Firestore / Supabase
-    const decodedUserId = decodeBase64UrlToUtf8(userHandleBase64Url);
+    // 3. Check local disk cache
+    const localCreds = loadPasskeyCredentials();
+    const localMatch = localCreds.find((c) => c.id === cleanCredId);
+    if (localMatch) return cacheAndBackfill(localMatch);
+
+    // 4. Recover via WebAuthn discoverable userHandle and/or optional identifier hint across Firestore & Supabase Admin
+    const candidateSet = new Set<string>();
+    const emailHints = new Set<string>();
+    const phoneHints = new Set<string>();
+
+    const decodedUserId = decodeBase64UrlToUtf8(userHandleBase64Url).trim();
     if (decodedUserId) {
-      const candidateSet = new Set<string>([decodedUserId]);
+      candidateSet.add(decodedUserId);
       const cleanPhone10 = extractCleanPhone10FromText(decodedUserId);
       if (cleanPhone10) {
+        phoneHints.add(cleanPhone10);
         candidateSet.add(`uid_${cleanPhone10}`);
-        if (serverFirestore) {
-          try {
-            const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", cleanPhone10));
-            const linkedUid = pSnap.exists() ? extractLinkedUserIdFromIndexDoc(pSnap.data()) : "";
-            if (linkedUid) candidateSet.add(linkedUid);
-          } catch {}
-        }
-      } else if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(decodedUserId)) {
+      }
+      if (sb?.auth?.admin && hasServiceRole && UUID_REGEX.test(decodedUserId)) {
+        try {
+          const { data: uRec } = await sb.auth.admin.getUserById(decodedUserId).catch(() => ({ data: null }));
+          const u = uRec?.user;
+          if (u) {
+            for (const linked of getAllowedUserIds(u)) {
+              if (linked) candidateSet.add(linked);
+            }
+            const p1 = extractCleanPhone10FromText(u.phone || u.user_metadata?.phone || u.email);
+            if (p1) {
+              phoneHints.add(p1);
+              candidateSet.add(`uid_${p1}`);
+            }
+            const e1 = String(u.user_metadata?.real_email || u.email || "").trim().toLowerCase();
+            if (e1 && e1.includes("@") && !isInternalPhoneEmail(e1)) {
+              emailHints.add(e1);
+            }
+          }
+        } catch {}
+      }
+      if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(decodedUserId)) {
         try {
           const uSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users", decodedUserId));
           if (uSnap.exists()) {
             const uData = uSnap.data() || {};
             const docPhone = extractCleanPhone10FromText(uData.phone || uData.clean_phone);
             if (docPhone) {
+              phoneHints.add(docPhone);
               candidateSet.add(`uid_${docPhone}`);
-              const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", docPhone));
-              const linkedUid = pSnap.exists() ? extractLinkedUserIdFromIndexDoc(pSnap.data()) : "";
-              if (linkedUid) candidateSet.add(linkedUid);
             }
             const docEmail = String(uData.email || "").trim().toLowerCase();
             if (docEmail && docEmail.includes("@") && !isInternalPhoneEmail(docEmail)) {
-              for (const eKey of getEmailIndexLookupKeys(docEmail)) {
-                if (!FIRESTORE_DOC_ID_REGEX.test(eKey)) continue;
-                const eSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_email", eKey));
-                const linkedUid = eSnap.exists() ? extractLinkedUserIdFromIndexDoc(eSnap.data()) : "";
-                if (linkedUid) candidateSet.add(linkedUid);
-              }
+              emailHints.add(docEmail);
             }
           }
         } catch {}
       }
-      const cloudCreds = await loadUserPasskeysFromCloud(Array.from(candidateSet));
-      const cloudMatch = cloudCreds.find((c) => c.id === credentialId);
+    }
+
+    if (identifierHint && typeof identifierHint === "string") {
+      const cleanIdent = identifierHint.trim().toLowerCase();
+      const identPhone10 = extractCleanPhone10FromText(cleanIdent);
+      if (identPhone10) {
+        phoneHints.add(identPhone10);
+        candidateSet.add(`uid_${identPhone10}`);
+      } else if (cleanIdent.includes("@") && !isInternalPhoneEmail(cleanIdent)) {
+        emailHints.add(cleanIdent);
+      }
+    }
+
+    if (serverFirestore) {
+      for (const p10 of Array.from(phoneHints)) {
+        try {
+          const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", p10));
+          const linkedUid = pSnap.exists() ? extractLinkedUserIdFromIndexDoc(pSnap.data()) : "";
+          if (linkedUid) candidateSet.add(linkedUid);
+        } catch {}
+      }
+      for (const em of Array.from(emailHints)) {
+        for (const eKey of getEmailIndexLookupKeys(em)) {
+          if (!FIRESTORE_DOC_ID_REGEX.test(eKey)) continue;
+          try {
+            const eSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_email", eKey));
+            const linkedUid = eSnap.exists() ? extractLinkedUserIdFromIndexDoc(eSnap.data()) : "";
+            if (linkedUid) candidateSet.add(linkedUid);
+          } catch {}
+        }
+      }
+    }
+
+    if (candidateSet.size > 0 || emailHints.size > 0 || phoneHints.size > 0) {
+      const cloudCreds = await loadUserPasskeysFromCloud(Array.from(candidateSet), {
+        emails: Array.from(emailHints),
+        phones: Array.from(phoneHints)
+      });
+      const cloudMatch = cloudCreds.find((c) => c.id === cleanCredId);
       if (cloudMatch) {
-        // Hydrate local cache so subsequent calls are instant
-        const merged = mergePasskeyRecords(localCreds, [cloudMatch]);
-        savePasskeyCredentials(merged);
-        return cloudMatch;
+        return cacheAndBackfill(cloudMatch);
       }
     }
 
@@ -11859,7 +11974,10 @@ Knowledge Base & Service Details:
       const allCreds = loadPasskeyCredentials();
       let allowCredentials: any[] = [];
 
-      if (identifier) {
+      // On native Android Credential Manager, always use pure discoverable passkey selection
+      // (omitting allowCredentials) so Google Password Manager displays all saved smartrun.in
+      // passkeys reliably instead of rejecting when a stale/partial allowCredentials list is supplied.
+      if (identifier && !isNativeAndroid) {
         const cleanIdent = String(identifier).trim().toLowerCase();
         const clean10 = cleanIdent.replace(/\D/g, "").slice(-10);
         let userCreds = allCreds.filter(
@@ -11940,7 +12058,11 @@ Knowledge Base & Service Details:
   app.post("/api/auth/passkey/login-verify", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
-      const { response, challengeToken } = req.body || {};
+      const { response: rawResponse, challengeToken, identifier } = req.body || {};
+      const response =
+        rawResponse && typeof rawResponse === "object"
+          ? normalizePasskeyCredentialResponse(rawResponse)
+          : null;
       if (!response || !response.id) {
         return res.status(400).json({ success: false, error: "Missing authentication response." });
       }
@@ -11951,7 +12073,7 @@ Knowledge Base & Service Details:
       }
 
       const userHandle = response?.response?.userHandle;
-      const cred = await findPasskeyForLogin(response.id, userHandle);
+      const cred = await findPasskeyForLogin(response.id, userHandle, typeof identifier === "string" ? identifier : undefined);
       if (!cred) {
         return res.status(404).json({
           success: false,
@@ -12231,7 +12353,11 @@ Knowledge Base & Service Details:
       if (!actor.authenticated) {
         return res.status(401).json({ success: false, error: "Please sign in again before saving a passkey." });
       }
-      const { userId: rawUserId, response, challengeToken, deviceName, email, phone, fullName } = req.body || {};
+      const { userId: rawUserId, response: rawRegResponse, challengeToken, deviceName, email, phone, fullName } = req.body || {};
+      const response =
+        rawRegResponse && typeof rawRegResponse === "object"
+          ? normalizePasskeyCredentialResponse(rawRegResponse)
+          : null;
       const requestedUserId = String(rawUserId || "").trim();
       if (requestedUserId && !actor.allowedUserIds.includes(requestedUserId)) {
         return res.status(403).json({ success: false, error: "You can only save a passkey for your own account." });

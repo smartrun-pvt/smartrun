@@ -27,7 +27,7 @@ if (isDevOrPreviewHost) {
 }
 
 const CACHE_PREFIX = 'smartrun';
-const CACHE_VERSION = 'v2.3.0';
+const CACHE_VERSION = 'v2.4.0';
 
 const CACHES = {
   static: `${CACHE_PREFIX}-static-${CACHE_VERSION}`,
@@ -36,11 +36,8 @@ const CACHES = {
   runtime: `${CACHE_PREFIX}-runtime-${CACHE_VERSION}`,
 };
 
-// Core app shell assets to precache on installation
+// Core static media assets to precache on installation (never precache HTML/sw.js/version.json)
 const PRECACHE_ASSETS = [
-  '/',
-  '/index.html',
-  '/manifest.json',
   '/favicon.ico',
   '/favicon.png',
   '/smartrun.jpeg',
@@ -91,7 +88,7 @@ self.addEventListener('install', (event) => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. ACTIVATE LIFECYCLE: Purge obsolete cache buckets
+// 2. ACTIVATE LIFECYCLE: Purge obsolete cache buckets (including legacy prefixes)
 // ---------------------------------------------------------------------------
 self.addEventListener('activate', (event) => {
   event.waitUntil(
@@ -101,7 +98,11 @@ self.addEventListener('activate', (event) => {
 
       await Promise.all(
         existingCacheNames.map((name) => {
-          if (!validCacheNames.has(name) && name.startsWith(CACHE_PREFIX)) {
+          const isManagedCache =
+            name.startsWith(CACHE_PREFIX) ||
+            name.startsWith('buildnow') ||
+            name.startsWith('giriraj');
+          if (!validCacheNames.has(name) && isManagedCache) {
             console.log('[SW] Deleting obsolete cache bucket:', name);
             return caches.delete(name);
           }
@@ -132,8 +133,12 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Rule 2: NEVER cache or intercept real-time / dynamic server APIs, Auth, Vite dev paths, or Payment endpoints
+  // Rule 2: NEVER cache or intercept real-time APIs, Auth, SW script, version/manifests, Vite dev paths, or Payment endpoints
   if (
+    url.pathname === '/sw.js' ||
+    url.pathname === '/version.json' ||
+    url.pathname === '/manifest.json' ||
+    url.pathname === '/manifest.webmanifest' ||
     url.pathname.startsWith('/api') ||
     url.pathname.startsWith('/rest') ||
     url.pathname.startsWith('/@') ||
@@ -241,11 +246,10 @@ self.addEventListener('fetch', (event) => {
   }
 
   // -------------------------------------------------------------------------
-  // STRATEGY C: Static Bundles & Scripts (/assets/*, CSS, JS) - Stale-While-Revalidate
+  // STRATEGY C: Content-Hashed Static Bundles (/assets/*) - Cache-First with Background Revalidation
   // -------------------------------------------------------------------------
   const isStaticBundle =
     url.pathname.startsWith('/assets/') ||
-    /\.(js|css)(\?.*)?$/i.test(url.pathname) ||
     url.hostname.includes('unpkg.com');
 
   if (isStaticBundle) {
@@ -273,59 +277,55 @@ self.addEventListener('fetch', (event) => {
   }
 
   // -------------------------------------------------------------------------
-  // STRATEGY D: HTML Navigation & SPA App Shell (Network-First with 2.5s Timeout Fallback)
+  // STRATEGY D: HTML Navigation & SPA App Shell (Strictly Network-First with 8s Cloud Run Cold-Start Timeout)
   // -------------------------------------------------------------------------
   if (request.mode === 'navigate' || request.headers.get('accept')?.includes('text/html')) {
     event.respondWith(
       (async () => {
         const staticCache = await caches.open(CACHES.static);
 
-        // Create a fast-timeout promise to prevent long white-screens on spotty 2G/3G connections
+        // Allow up to 8s for Cloud Run cold starts before falling back to offline cache
         const networkTimeout = new Promise((resolve) => {
-          setTimeout(() => resolve(null), 2500);
+          setTimeout(() => resolve(null), 8000);
         });
 
         try {
-          const networkFetch = fetch(request)
+          const networkFetch = fetch(request, { cache: 'no-store' })
             .then(async (response) => {
-              if (response && response.status === 200) {
-                // Update cached index.html in background
+              const contentType = response?.headers?.get('content-type') || '';
+              if (response && response.status === 200 && contentType.includes('text/html')) {
                 staticCache.put('/index.html', response.clone()).catch(() => {});
               }
               return response;
             })
             .catch(() => null);
 
-          // Race network against the 2.5s timeout for resilient response
           const networkResult = await Promise.race([networkFetch, networkTimeout]);
 
           if (networkResult && networkResult.status === 200) {
             return networkResult;
           }
 
-          // If network timed out or failed, serve cached index.html
           const cachedIndex =
-            (await staticCache.match(request)) ||
             (await staticCache.match('/index.html')) ||
-            (await staticCache.match('/'));
+            (await staticCache.match(request));
 
           if (cachedIndex) {
             return cachedIndex;
           }
 
-          // Fallback to awaiting network if cache empty
           const fallbackResponse = await networkFetch;
           if (fallbackResponse) return fallbackResponse;
         } catch (err) {
           const cachedIndex =
             (await staticCache.match('/index.html')) ||
-            (await staticCache.match('/'));
+            (await staticCache.match(request));
           if (cachedIndex) return cachedIndex;
         }
 
         // Final fallback if totally empty
-        return new Response('<h1>BuildNow is loading... Please check your internet connection.</h1>', {
-          headers: { 'Content-Type': 'text/html' },
+        return new Response('<h1>SmartRun is loading... Please check your internet connection.</h1>', {
+          headers: { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' },
         });
       })()
     );
