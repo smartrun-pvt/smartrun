@@ -2,11 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MAX_PASSKEY_NAME_LENGTH,
+  buildFirestoreEmailIndexKey,
+  extractLinkedUserIdFromIndexDoc,
+  extractUserMetadataPasskeys,
   formatPasskeyError,
+  getEmailIndexLookupKeys,
   mergePasskeyRecords,
   normalizeAndroidCredentialOptions,
   sanitizePasskeyDeviceName,
-  sanitizePasskeyRecordForStorage
+  sanitizePasskeyRecordForStorage,
+  shouldRetryPasskeyWithFallbackToken
 } from './passkeyHelper.ts';
 
 test('sanitizePasskeyDeviceName trims and normalizes valid custom passkey names', () => {
@@ -185,5 +190,67 @@ test('formatPasskeyError handles Jetpack Credential Manager DOM error URIs, NO_C
     { isNativeApp: true, mode: 'register' }
   );
   assert.match(corsErr.message || '', /Could not reach the SmartRun server/i);
+});
+
+test('extractLinkedUserIdFromIndexDoc reads snake_case user_id (Firestore syncUserToFirebase format) as well as uid/userId', () => {
+  assert.equal(
+    extractLinkedUserIdFromIndexDoc({
+      user_id: '761f7ffb-3354-4c36-adfa-61a8578561fa',
+      email: 'user@example.com'
+    }),
+    '761f7ffb-3354-4c36-adfa-61a8578561fa'
+  );
+  assert.equal(
+    extractLinkedUserIdFromIndexDoc({ uid: 'd58bb432-2e53-4e58-8d8c-488962b8fc61' }),
+    'd58bb432-2e53-4e58-8d8c-488962b8fc61'
+  );
+  assert.equal(
+    extractLinkedUserIdFromIndexDoc({ userId: 'uid_9798881368' }),
+    'uid_9798881368'
+  );
+  assert.equal(extractLinkedUserIdFromIndexDoc(null), '');
+  assert.equal(extractLinkedUserIdFromIndexDoc({ user_id: '   ' }), '');
+});
+
+test('buildFirestoreEmailIndexKey and getEmailIndexLookupKeys match syncUserToFirebase and preserve legacy keys for hyphenated emails', () => {
+  assert.equal(buildFirestoreEmailIndexKey('MDHassan1738@Gmail.com'), 'mdhassan1738_gmail_com');
+  assert.deepEqual(getEmailIndexLookupKeys('mdhassan1738@gmail.com'), ['mdhassan1738_gmail_com']);
+  assert.deepEqual(getEmailIndexLookupKeys('dev-user_1@smartrun.in'), [
+    'dev-user_1_smartrun_in',
+    'dev_user_1_smartrun_in'
+  ]);
+  assert.deepEqual(getEmailIndexLookupKeys('invalid'), []);
+});
+
+test('extractUserMetadataPasskeys surfaces verified Supabase user_metadata passkeys without requiring service role key', () => {
+  const creds = extractUserMetadataPasskeys({
+    id: '761f7ffb-3354-4c36-adfa-61a8578561fa',
+    user_metadata: {
+      passkeys: [
+        {
+          id: 'cred-meta-1',
+          publicKey: 'pk-meta-1',
+          userId: '761f7ffb-3354-4c36-adfa-61a8578561fa',
+          counter: 1,
+          deviceName: 'Pixel 9 Pro',
+          createdAt: '2026-11-29T10:00:00.000Z'
+        },
+        { id: 'malformed-missing-pk' }
+      ]
+    }
+  });
+  assert.equal(creds.length, 1);
+  assert.equal(creds[0].id, 'cred-meta-1');
+  assert.equal(creds[0].deviceName, 'Pixel 9 Pro');
+  assert.deepEqual(extractUserMetadataPasskeys(null), []);
+});
+
+test('shouldRetryPasskeyWithFallbackToken retries on both 401 and 403 when a fallback token is present', () => {
+  assert.equal(shouldRetryPasskeyWithFallbackToken(401, true), true);
+  assert.equal(shouldRetryPasskeyWithFallbackToken(403, true), true);
+  assert.equal(shouldRetryPasskeyWithFallbackToken(401, false), false);
+  assert.equal(shouldRetryPasskeyWithFallbackToken(403, false), false);
+  assert.equal(shouldRetryPasskeyWithFallbackToken(200, true), false);
+  assert.equal(shouldRetryPasskeyWithFallbackToken(500, true), false);
 });
 

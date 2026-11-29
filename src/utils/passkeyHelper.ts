@@ -617,4 +617,67 @@ export function normalizeAndroidCredentialOptions<T extends Record<string, any>>
   return copy as T;
 }
 
+/**
+ * Extracts the linked user ID from a Firestore `users_by_phone` or `users_by_email` index document.
+ * `syncUserToFirebase` stores `user_id` (snake_case), while legacy/alternate writers may store `uid` or `userId`.
+ */
+export function extractLinkedUserIdFromIndexDoc(
+  data: Record<string, unknown> | null | undefined
+): string {
+  if (!data || typeof data !== 'object') return '';
+  for (const candidate of [data.user_id, data.uid, data.userId]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Builds the canonical Firestore `users_by_email` document ID matching `syncUserToFirebase`.
+ */
+export function buildFirestoreEmailIndexKey(email: string): string {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean || !clean.includes('@')) return '';
+  return clean.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+}
+
+/**
+ * Returns deduplicated Firestore `users_by_email` lookup keys (canonical + legacy alphanumeric-only)
+ * so historic email index documents containing hyphens or underscores are always found.
+ */
+export function getEmailIndexLookupKeys(email: string): string[] {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean || !clean.includes('@')) return [];
+  const canonical = buildFirestoreEmailIndexKey(clean);
+  const legacy = clean.replace(/[^a-z0-9]/g, '_').slice(0, 120);
+  const keys: string[] = [];
+  if (canonical) keys.push(canonical);
+  if (legacy && legacy !== canonical) keys.push(legacy);
+  return keys;
+}
+
+/**
+ * Safely extracts and sanitizes saved passkeys directly from a verified Supabase Auth user's
+ * `user_metadata.passkeys` so passkeys remain visible even when `SUPABASE_SERVICE_ROLE_KEY` is unavailable.
+ */
+export function extractUserMetadataPasskeys(
+  authUser: Record<string, any> | null | undefined
+): StoredPasskeyRecord[] {
+  const rawList = authUser?.user_metadata?.passkeys;
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  return mergePasskeyRecords(rawList);
+}
+
+/**
+ * Determines whether a client passkey API request should retry once using its fallback auth token
+ * (e.g., retrying with the server session token if a cached Supabase token returns 401 or 403).
+ */
+export function shouldRetryPasskeyWithFallbackToken(
+  status: number,
+  hasFallbackToken: boolean
+): boolean {
+  return Boolean(hasFallbackToken) && (status === 401 || status === 403);
+}
+
 

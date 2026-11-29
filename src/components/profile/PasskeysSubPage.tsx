@@ -10,9 +10,11 @@ import {
   isPasskeySupported
 } from '../../services/passkeyService';
 import {
+  extractUserMetadataPasskeys,
   formatPasskeyError,
   MAX_PASSKEY_NAME_LENGTH,
-  sanitizePasskeyDeviceName
+  sanitizePasskeyDeviceName,
+  shouldRetryPasskeyWithFallbackToken
 } from '../../utils/passkeyHelper';
 import { isNativePhoneApp } from '../../utils/platformDetection';
 import { getServerAuthToken } from '../../services/serverAuthService';
@@ -104,7 +106,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
     };
 
     const firstRes = await doRequest(primary);
-    if (firstRes.status === 401 && fallback) {
+    if (shouldRetryPasskeyWithFallbackToken(firstRes.status, Boolean(fallback))) {
       return await doRequest(fallback);
     }
     return firstRes;
@@ -120,7 +122,12 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
 
       // 1. Fetch from server passkey store (merges all linked IDs for the signed-in user)
       try {
-        const res = await fetchPasskeyApi(`/api/auth/passkey/list?userId=${encodeURIComponent(userId)}`);
+        let res = await fetchPasskeyApi(`/api/auth/passkey/list?userId=${encodeURIComponent(userId)}`);
+        // If local userProfile.id differs from the active token's primary ID (e.g. linked phone/Google account),
+        // retry without ?userId= so the server authoritatively returns the authenticated session's passkeys.
+        if (res.status === 403) {
+          res = await fetchPasskeyApi('/api/auth/passkey/list');
+        }
         const data = await res.json().catch(() => null);
         if (res.ok && data && data.success && Array.isArray(data.credentials)) {
           combined = [...data.credentials];
@@ -135,7 +142,26 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
         serverLoadError = formatPasskeyError(err, { isNativeApp, mode: 'login' }).message;
       }
 
-      // 2. Fetch from Supabase native passkey API if enrolled
+      // 2. Merge passkeys from Supabase Auth user_metadata & native passkey API if enrolled
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const metaPasskeys = extractUserMetadataPasskeys(sessionData?.session?.user);
+        if (metaPasskeys.length > 0) {
+          const existingIds = new Set(combined.map((c) => c.id));
+          metaPasskeys.forEach((pk) => {
+            if (!existingIds.has(pk.id)) {
+              existingIds.add(pk.id);
+              combined.push({
+                id: pk.id,
+                deviceName: pk.deviceName || 'Saved Passkey',
+                createdAt: pk.createdAt,
+                lastUsedAt: pk.lastUsedAt
+              });
+            }
+          });
+        }
+      } catch {}
+
       try {
         if ((supabase.auth as any)?.passkey?.list) {
           const { data: sbPasskeys } = await (supabase.auth as any).passkey.list();
@@ -143,6 +169,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
             const existingIds = new Set(combined.map((c) => c.id));
             sbPasskeys.forEach((pk: any) => {
               if (!existingIds.has(pk.id)) {
+                existingIds.add(pk.id);
                 combined.push({
                   id: pk.id,
                   deviceName: pk.friendly_name || pk.nickname || 'Supabase Passkey',
@@ -458,7 +485,12 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
             </button>
           </div>
 
-          {passkeys.length === 0 ? (
+          {isLoading && passkeys.length === 0 ? (
+            <div className="p-6 text-center space-y-2">
+              <Loader2 className="w-5 h-5 text-slate-400 animate-spin mx-auto" />
+              <p className="text-xs font-medium text-slate-500">Loading saved passkeys...</p>
+            </div>
+          ) : passkeys.length === 0 ? (
             <div className="p-6 text-center space-y-1.5">
               <div className="w-10 h-10 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
                 <Fingerprint className="w-5 h-5" />

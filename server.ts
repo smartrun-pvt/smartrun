@@ -39,6 +39,9 @@ import {
 } from "./src/utils/seoHelper";
 import {
   decodeBase64UrlToUtf8,
+  extractLinkedUserIdFromIndexDoc,
+  extractUserMetadataPasskeys,
+  getEmailIndexLookupKeys,
   mergePasskeyRecords,
   normalizeAndroidCredentialOptions,
   resolveWebAuthnRpConfig,
@@ -11254,6 +11257,7 @@ Knowledge Base & Service Details:
     allowedUserIds: string[];
     primaryUserId: string;
     supabaseAuthUserId: string;
+    sbUserPasskeys: PasskeyRecord[];
   }> {
     const allowedSet = new Set<string>();
     let supabaseAuthUserId = "";
@@ -11261,6 +11265,7 @@ Knowledge Base & Service Details:
     const emailCandidates = new Set<string>();
 
     const sbUser = await getAuthenticatedUser(req);
+    const sbUserPasskeys = extractUserMetadataPasskeys(sbUser);
     if (sbUser?.id) {
       supabaseAuthUserId = String(sbUser.id).trim();
       for (const uid of getAllowedUserIds(sbUser)) {
@@ -11289,27 +11294,114 @@ Knowledge Base & Service Details:
       }
     }
 
-    // Include deterministic uid_<phone10> alias and Firestore linked UIDs for the authenticated user's own verified phone/email
+    // Step 1: Hydrate verified phone & email from the authenticated user's own Firestore/Supabase profile docs
+    // (critical when a Google OAuth JWT only carries email, while the user's linked phone lives in users/{uid} or user_profiles)
+    const initialUids = Array.from(allowedSet);
+    const sb = getServerSupabase();
+    if (initialUids.length > 0) {
+      await Promise.all(
+        initialUids.map(async (uid) => {
+          if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(uid)) {
+            try {
+              const uSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users", uid));
+              if (uSnap.exists()) {
+                const uData = uSnap.data() || {};
+                const docPhone = extractCleanPhone10FromText(uData.phone || uData.clean_phone);
+                if (docPhone) phoneCandidates.add(docPhone);
+                const docEmail = String(uData.email || "").trim().toLowerCase();
+                if (docEmail && docEmail.includes("@") && !isInternalPhoneEmail(docEmail)) {
+                  emailCandidates.add(docEmail);
+                }
+                const docLinkedUid = extractLinkedUserIdFromIndexDoc(uData);
+                if (docLinkedUid) allowedSet.add(docLinkedUid);
+              }
+            } catch {}
+          }
+        })
+      );
+
+      if (sb) {
+        try {
+          const { data: profRows } = await sb
+            .from("user_profiles")
+            .select("user_id, phone, email")
+            .in("user_id", initialUids)
+            .limit(10);
+          if (Array.isArray(profRows)) {
+            for (const row of profRows) {
+              const rp = extractCleanPhone10FromText(row?.phone);
+              if (rp) phoneCandidates.add(rp);
+              const re = String(row?.email || "").trim().toLowerCase();
+              if (re && re.includes("@") && !isInternalPhoneEmail(re)) {
+                emailCandidates.add(re);
+              }
+            }
+          }
+        } catch {}
+      }
+    }
+
+    // Step 2: Resolve linked UIDs from Firestore users_by_phone / users_by_email (reading snake_case `user_id` AND legacy `uid`)
     for (const clean10 of phoneCandidates) {
       allowedSet.add(`uid_${clean10}`);
       if (serverFirestore) {
         try {
           const phoneRef = firestoreDoc(serverFirestore, "users_by_phone", clean10);
           const snap = await firestoreGetDoc(phoneRef);
-          const linkedUid = snap.exists() ? String(snap.data()?.uid || "").trim() : "";
+          const linkedUid = snap.exists() ? extractLinkedUserIdFromIndexDoc(snap.data()) : "";
           if (linkedUid) allowedSet.add(linkedUid);
+        } catch {}
+      }
+      if (sb) {
+        try {
+          const { data: phoneRows } = await sb
+            .from("user_profiles")
+            .select("user_id, email")
+            .in("phone", [clean10, `+91${clean10}`, `91${clean10}`])
+            .limit(10);
+          if (Array.isArray(phoneRows)) {
+            for (const row of phoneRows) {
+              if (typeof row?.user_id === "string" && row.user_id.trim()) {
+                allowedSet.add(row.user_id.trim());
+              }
+              const rowEmail = String(row?.email || "").trim().toLowerCase();
+              if (rowEmail && rowEmail.includes("@") && !isInternalPhoneEmail(rowEmail)) {
+                emailCandidates.add(rowEmail);
+              }
+            }
+          }
         } catch {}
       }
     }
     for (const emailAddr of emailCandidates) {
       if (serverFirestore) {
-        try {
-          const emailKey = emailAddr.replace(/[^a-z0-9]/g, "_");
-          if (FIRESTORE_DOC_ID_REGEX.test(emailKey)) {
+        for (const emailKey of getEmailIndexLookupKeys(emailAddr)) {
+          if (!FIRESTORE_DOC_ID_REGEX.test(emailKey)) continue;
+          try {
             const emailRef = firestoreDoc(serverFirestore, "users_by_email", emailKey);
             const snap = await firestoreGetDoc(emailRef);
-            const linkedUid = snap.exists() ? String(snap.data()?.uid || "").trim() : "";
+            const linkedUid = snap.exists() ? extractLinkedUserIdFromIndexDoc(snap.data()) : "";
             if (linkedUid) allowedSet.add(linkedUid);
+          } catch {}
+        }
+      }
+      if (sb) {
+        try {
+          const { data: emailRows } = await sb
+            .from("user_profiles")
+            .select("user_id, phone")
+            .eq("email", emailAddr)
+            .limit(10);
+          if (Array.isArray(emailRows)) {
+            for (const row of emailRows) {
+              if (typeof row?.user_id === "string" && row.user_id.trim()) {
+                allowedSet.add(row.user_id.trim());
+              }
+              const rowPhone = extractCleanPhone10FromText(row?.phone);
+              if (rowPhone) {
+                allowedSet.add(`uid_${rowPhone}`);
+              }
+            }
           }
         } catch {}
       }
@@ -11320,7 +11412,8 @@ Knowledge Base & Service Details:
       authenticated: allowedUserIds.length > 0,
       allowedUserIds,
       primaryUserId: allowedUserIds[0] || "",
-      supabaseAuthUserId
+      supabaseAuthUserId,
+      sbUserPasskeys
     };
   }
 
@@ -11580,19 +11673,42 @@ Knowledge Base & Service Details:
     // 2. Recover via WebAuthn discoverable userHandle -> userId from Firestore / Supabase
     const decodedUserId = decodeBase64UrlToUtf8(userHandleBase64Url);
     if (decodedUserId) {
-      const candidateIds = [decodedUserId];
+      const candidateSet = new Set<string>([decodedUserId]);
       const cleanPhone10 = extractCleanPhone10FromText(decodedUserId);
       if (cleanPhone10) {
-        candidateIds.push(`uid_${cleanPhone10}`);
+        candidateSet.add(`uid_${cleanPhone10}`);
         if (serverFirestore) {
           try {
             const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", cleanPhone10));
-            const linkedUid = pSnap.exists() ? String(pSnap.data()?.uid || "").trim() : "";
-            if (linkedUid) candidateIds.push(linkedUid);
+            const linkedUid = pSnap.exists() ? extractLinkedUserIdFromIndexDoc(pSnap.data()) : "";
+            if (linkedUid) candidateSet.add(linkedUid);
           } catch {}
         }
+      } else if (serverFirestore && FIRESTORE_DOC_ID_REGEX.test(decodedUserId)) {
+        try {
+          const uSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users", decodedUserId));
+          if (uSnap.exists()) {
+            const uData = uSnap.data() || {};
+            const docPhone = extractCleanPhone10FromText(uData.phone || uData.clean_phone);
+            if (docPhone) {
+              candidateSet.add(`uid_${docPhone}`);
+              const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", docPhone));
+              const linkedUid = pSnap.exists() ? extractLinkedUserIdFromIndexDoc(pSnap.data()) : "";
+              if (linkedUid) candidateSet.add(linkedUid);
+            }
+            const docEmail = String(uData.email || "").trim().toLowerCase();
+            if (docEmail && docEmail.includes("@") && !isInternalPhoneEmail(docEmail)) {
+              for (const eKey of getEmailIndexLookupKeys(docEmail)) {
+                if (!FIRESTORE_DOC_ID_REGEX.test(eKey)) continue;
+                const eSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_email", eKey));
+                const linkedUid = eSnap.exists() ? extractLinkedUserIdFromIndexDoc(eSnap.data()) : "";
+                if (linkedUid) candidateSet.add(linkedUid);
+              }
+            }
+          }
+        } catch {}
       }
-      const cloudCreds = await loadUserPasskeysFromCloud(candidateIds);
+      const cloudCreds = await loadUserPasskeysFromCloud(Array.from(candidateSet));
       const cloudMatch = cloudCreds.find((c) => c.id === credentialId);
       if (cloudMatch) {
         // Hydrate local cache so subsequent calls are instant
@@ -11626,20 +11742,22 @@ Knowledge Base & Service Details:
         // Also check Firestore phone/email lookup index if local disk cache is cold (stateless Cloud Run instance)
         if (userCreds.length === 0 && serverFirestore) {
           try {
-            const lookupIds: string[] = [];
+            const lookupSet = new Set<string>();
             if (clean10.length === 10 && /^[6-9]\d{9}$/.test(clean10)) {
-              lookupIds.push(`uid_${clean10}`);
+              lookupSet.add(`uid_${clean10}`);
               const pSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_phone", clean10));
-              if (pSnap.exists() && pSnap.data()?.uid) lookupIds.push(String(pSnap.data().uid));
+              const linkedUid = pSnap.exists() ? extractLinkedUserIdFromIndexDoc(pSnap.data()) : "";
+              if (linkedUid) lookupSet.add(linkedUid);
             } else if (cleanIdent.includes("@")) {
-              const eKey = cleanIdent.replace(/[^a-z0-9]/g, "_");
-              if (FIRESTORE_DOC_ID_REGEX.test(eKey)) {
+              for (const eKey of getEmailIndexLookupKeys(cleanIdent)) {
+                if (!FIRESTORE_DOC_ID_REGEX.test(eKey)) continue;
                 const eSnap = await firestoreGetDoc(firestoreDoc(serverFirestore, "users_by_email", eKey));
-                if (eSnap.exists() && eSnap.data()?.uid) lookupIds.push(String(eSnap.data().uid));
+                const linkedUid = eSnap.exists() ? extractLinkedUserIdFromIndexDoc(eSnap.data()) : "";
+                if (linkedUid) lookupSet.add(linkedUid);
               }
             }
-            if (lookupIds.length > 0) {
-              userCreds = await loadUserPasskeysFromCloud(lookupIds);
+            if (lookupSet.size > 0) {
+              userCreds = await loadUserPasskeysFromCloud(Array.from(lookupSet));
             }
           } catch {}
         }
@@ -11906,7 +12024,7 @@ Knowledge Base & Service Details:
       const allowedSet = new Set(actor.allowedUserIds);
       const localCreds = loadPasskeyCredentials().filter((c) => allowedSet.has(c.userId));
       const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
-      const existingCreds = mergePasskeyRecords(cloudCreds, localCreds);
+      const existingCreds = mergePasskeyRecords(cloudCreds, actor.sbUserPasskeys, localCreds);
 
       const cleanName = String(fullName || "Customer").trim();
       const cleanEmailOrPhone = email || phone || `Customer-${String(userId).slice(0, 6)}`;
@@ -12021,13 +12139,17 @@ Knowledge Base & Service Details:
 
       const mergedUserCreds = mergePasskeyRecords(
         cloudCreds,
+        actor.sbUserPasskeys,
         nextAll.filter((x) => allowedSet.has(x.userId)),
         [newCred]
       );
       const persistTargetIds = Array.from(
         new Set([userId, ...actor.allowedUserIds, ...(actor.supabaseAuthUserId ? [actor.supabaseAuthUserId] : [])])
       );
-      await persistUserPasskeysToCloud(persistTargetIds, mergedUserCreds);
+      const persistResult = await persistUserPasskeysToCloud(persistTargetIds, mergedUserCreds);
+      if (!persistResult.firestoreSaved && !persistResult.supabaseSaved) {
+        console.warn("[Passkeys] Warning: passkey saved locally but neither Firestore nor Supabase persisted it for", persistTargetIds);
+      }
 
       writeAuditLog(req, {
         actorType: "customer",
@@ -12073,7 +12195,7 @@ Knowledge Base & Service Details:
     const allLocal = loadPasskeyCredentials();
     const localCreds = allLocal.filter((c) => allowedSet.has(c.userId));
     const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
-    const mergedCreds = mergePasskeyRecords(cloudCreds, localCreds);
+    const mergedCreds = mergePasskeyRecords(cloudCreds, actor.sbUserPasskeys, localCreds);
 
     // Hydrate local cache if cloud had records missing from this container's ephemeral disk
     if (mergedCreds.length > localCreds.length) {
@@ -12114,6 +12236,7 @@ Knowledge Base & Service Details:
     const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
     const nextUserCreds = mergePasskeyRecords(
       cloudCreds,
+      actor.sbUserPasskeys,
       nextAll.filter((c) => allowedSet.has(c.userId))
     ).filter((c) => c.id !== id);
     const persistTargetIds = Array.from(
@@ -12168,6 +12291,7 @@ Knowledge Base & Service Details:
       const cloudCreds = await loadUserPasskeysFromCloud(actor.allowedUserIds);
       const mergedUserCreds = mergePasskeyRecords(
         cloudCreds,
+        actor.sbUserPasskeys,
         allCreds.filter((x) => allowedSet.has(x.userId))
       );
 
