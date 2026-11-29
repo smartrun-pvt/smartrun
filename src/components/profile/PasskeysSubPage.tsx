@@ -713,18 +713,17 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
                             </button>
                           </div>
                         ) : (
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
                               onClick={() => startRenamePasskey(pk)}
                               disabled={isSavingRename}
                               data-action="edit-passkey"
-                              className="min-h-[36px] px-2.5 py-1.5 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 hover:text-slate-900 border border-slate-200/80 rounded-xl transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                              className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer shrink-0 disabled:opacity-50"
                               title="Edit passkey name"
                               aria-label={`Edit ${displayName}`}
                             >
-                              <Pencil className="w-3.5 h-3.5 shrink-0" />
-                              <span>Edit</span>
+                              <Pencil className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
