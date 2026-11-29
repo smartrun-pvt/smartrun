@@ -719,7 +719,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
                               onClick={() => startRenamePasskey(pk)}
                               disabled={isSavingRename}
                               data-action="edit-passkey"
-                              className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                              className="min-w-[36px] min-h-[36px] flex items-center justify-center text-black hover:text-black hover:bg-slate-100 rounded-xl transition-colors cursor-pointer shrink-0 disabled:opacity-50"
                               title="Edit passkey name"
                               aria-label={`Edit ${displayName}`}
                             >
@@ -728,7 +728,7 @@ export const PasskeysSubPage: React.FC<PasskeysSubPageProps> = ({ userProfile, o
                             <button
                               type="button"
                               onClick={() => handleDeletePasskey(pk.id)}
-                              className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors cursor-pointer shrink-0"
+                              className="min-w-[36px] min-h-[36px] flex items-center justify-center text-black hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors cursor-pointer shrink-0"
                               title="Remove passkey"
                               aria-label={`Remove ${displayName}`}
                             >

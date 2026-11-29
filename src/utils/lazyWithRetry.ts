@@ -28,6 +28,42 @@ export function isDynamicImportError(error: unknown): boolean {
 }
 
 /**
+ * Checks whether an error was caused by a Vite dev dep-hash mismatch loading
+ * a second copy of React alongside an already-mounted React instance
+ * (e.g., `?v=old` vs `?v=new` when HMR is disabled and a lazy route mounts).
+ */
+export function isStaleReactModuleMismatchError(error: unknown): boolean {
+  if (!error) return false;
+  const message =
+    typeof error === 'string'
+      ? error
+      : typeof (error as any)?.message === 'string'
+      ? (error as any).message
+      : '';
+
+  if (!message) return false;
+
+  return (
+    /Cannot read properties of null \(reading ['"]use(?:Context|State|Effect|LayoutEffect|Ref|Memo|Callback|Reducer|Id|SyncExternalStore|Transition|DeferredValue|DebugValue|ImperativeHandle|InsertionEffect|Optimistic|ActionState)['"]\)/i.test(
+      message
+    ) ||
+    /null is not an object \(evaluating '[^']*\.use(?:Context|State|Effect|LayoutEffect|Ref|Memo|Callback|Reducer|Id|SyncExternalStore|Transition|DeferredValue|DebugValue|ImperativeHandle|InsertionEffect|Optimistic|ActionState)'\)/i.test(
+      message
+    ) ||
+    /dispatcher is null/i.test(message) ||
+    /Invalid hook call/i.test(message)
+  );
+}
+
+/**
+ * True when either a dynamic chunk fetch failed or a stale module hash loaded
+ * mismatched React/router instances that require a clean full page reload.
+ */
+export function isRecoverableModuleError(error: unknown): boolean {
+  return isDynamicImportError(error) || isStaleReactModuleMismatchError(error);
+}
+
+/**
  * Performs a loop-protected page reload (at most once per 15 seconds) when online,
  * allowing Vite / production assets to re-fetch fresh module manifests and hashes.
  */

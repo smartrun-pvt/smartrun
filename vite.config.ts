@@ -2,14 +2,24 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 import {defineConfig} from 'vite';
 
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const APP_VERSION = process.env.npm_package_version || '1.1.4';
 const APP_VERSION_CODE = 15;
-const BUILD_TIME = new Date().toISOString();
-const BUILD_ID = process.env.BUILD_ID || process.env.VITE_APP_BUILD_ID || `v${APP_VERSION}-15-${Date.now()}`;
 
 export default defineConfig(({ command }) => {
+  const isBuild = command === 'build';
+  // Keep `define` strictly deterministic in dev (`serve`) so Vite's dep-optimizer
+  // configHash/browserHash stays stable across dev server restarts and never loads
+  // two copies of React (?v=old vs ?v=new) into an already-open tab when HMR is off.
+  const BUILD_TIME = isBuild ? new Date().toISOString() : `dev-v${APP_VERSION}-${APP_VERSION_CODE}`;
+  const BUILD_ID =
+    process.env.BUILD_ID ||
+    process.env.VITE_APP_BUILD_ID ||
+    (isBuild ? `v${APP_VERSION}-${APP_VERSION_CODE}-${Date.now()}` : `v${APP_VERSION}-${APP_VERSION_CODE}-dev`);
+
   return {
     base: process.env.CAPACITOR_BUILD ? './' : '/',
     plugins: [
@@ -17,9 +27,10 @@ export default defineConfig(({ command }) => {
       tailwindcss(),
       {
         name: 'generate-version-file',
+        apply: 'build',
         buildStart() {
           try {
-            const publicDir = path.resolve(__dirname, 'public');
+            const publicDir = path.resolve(ROOT_DIR, 'public');
             if (!fs.existsSync(publicDir)) {
               fs.mkdirSync(publicDir, { recursive: true });
             }
@@ -45,9 +56,9 @@ export default defineConfig(({ command }) => {
       __BUILD_TIMESTAMP__: JSON.stringify(BUILD_TIME),
     },
     resolve: {
-      dedupe: ['react', 'react-dom', 'react-router-dom'],
+      dedupe: ['react', 'react-dom', 'react-router', 'react-router-dom'],
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(ROOT_DIR, '.'),
       },
     },
     server: {

@@ -52,9 +52,41 @@ export function registerServiceWorker() {
   }
 
   window.addEventListener('load', () => {
+    const hadControllerAtBoot = Boolean(navigator.serviceWorker.controller);
+    let hasTriggeredControllerReload = false;
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadControllerAtBoot || hasTriggeredControllerReload) return;
+      hasTriggeredControllerReload = true;
+      try {
+        const lastReload = Number(window.sessionStorage?.getItem('smartrun_sw_controller_reload_ts') || '0');
+        if (Number.isFinite(lastReload) && Date.now() - lastReload < 15000) {
+          return;
+        }
+        window.sessionStorage?.setItem('smartrun_sw_controller_reload_ts', String(Date.now()));
+      } catch {}
+      window.location.reload();
+    });
+
     navigator.serviceWorker
-      .register('/sw.js', { scope: '/' })
+      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
       .then((registration) => {
+        let lastUpdateCheckAt = Date.now();
+
+        const checkForSwUpdate = () => {
+          const now = Date.now();
+          if (now - lastUpdateCheckAt < 60_000) return;
+          lastUpdateCheckAt = now;
+          registration.update().catch(() => {});
+        };
+
+        // Check for SW updates whenever a returning tab becomes visible
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            checkForSwUpdate();
+          }
+        });
+
         // Check for updates on load and periodically
         registration.addEventListener('updatefound', () => {
           const installingWorker = registration.installing;
@@ -62,6 +94,7 @@ export function registerServiceWorker() {
             installingWorker.addEventListener('statechange', () => {
               if (installingWorker.state === 'installed' && navigator.serviceWorker.controller) {
                 console.log('[SW] New version available for SmartRun');
+                installingWorker.postMessage({ type: 'SKIP_WAITING' });
               }
             });
           }
@@ -94,7 +127,7 @@ export function prewarmImageCache(imageUrls: string[]) {
     }
 
     caches
-      .open('smartrun-images-v2.3.0')
+      .open('smartrun-images-v2.4.0')
       .then(async (cache) => {
         const urlsToPrewarm = validUrls.slice(0, 20);
         await Promise.allSettled(

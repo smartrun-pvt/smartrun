@@ -31,3 +31,10 @@ RESEND_API_KEY=re_...
 GEMINI_API_KEY=...
 ```
 
+## Cache & Cross-Browser Rollout Consistency (Cloud Run + Cloudflare)
+- **Single Active Revision**: Keep 100% Cloud Run traffic routed to the latest revision (no split traffic between older and newer revisions).
+- **Strict No-Store Entrypoints**: `server.ts` serves `/`, `*.html`, `/sw.js`, `/version.json`, `/api/version`, and `/manifest.*` with `Cache-Control: no-cache, no-store, must-revalidate, max-age=0`, `CDN-Cache-Control: no-store`, and `Cloudflare-CDN-Cache-Control: no-store`. Only content-hashed `/assets/*` bundles and static media receive `immutable` 1-year caching.
+- **Post-Deploy Cloudflare Step**: After deploying a new Cloud Run revision, purge Cloudflare cache once (specifically `/sw.js` if upgrading from an older revision that allowed `max-age=14400`).
+- **Canonical Domain Redirect (Recommended in Cloudflare)**: Configure a Cloudflare Redirect Rule (`301`) from `https://smartrun.in/*` -> `https://www.smartrun.in/$1` so browsers do not split Service Workers, CacheStorage, or login state across apex vs `www`.
+
+

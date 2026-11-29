@@ -1,6 +1,6 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { RefreshCw, AlertTriangle, Home } from 'lucide-react';
-import { isDynamicImportError } from '../utils/lazyWithRetry';
+import { isRecoverableModuleError, triggerStaleModuleReload } from '../utils/lazyWithRetry';
 
 interface Props {
   children: ReactNode;
@@ -23,10 +23,13 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public override componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Uncaught React Error caught by ErrorBoundary:', error, errorInfo);
+    if (isRecoverableModuleError(error)) {
+      triggerStaleModuleReload();
+    }
   }
 
   private handleReload = () => {
-    const failedModuleLoad = isDynamicImportError(this.state.error);
+    const failedModuleLoad = isRecoverableModuleError(this.state.error);
     this.setState({ hasError: false, error: null });
 
     if (typeof window !== 'undefined') {

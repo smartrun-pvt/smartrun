@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { CLIENT_BUILD_ID, APP_VERSION, ServerVersionInfo } from '../version';
 import { API_BASE_URL } from '../lib/apiBase';
+import { shouldAutoReloadForNewBuild } from '../utils/cacheConsistencyHelper';
 
 export interface UseVersionCheckOptions {
   /** Check interval in milliseconds (default: 45000 / 45s) */
@@ -31,6 +33,7 @@ export interface VersionCheckState {
 
 const STORAGE_LAST_REFRESHED_BUILD = 'giriraj_last_soft_refresh_build';
 const STORAGE_LAST_REFRESHED_TIME = 'giriraj_last_soft_refresh_time';
+const STORAGE_RELOADED_FOR_BUILD = 'smartrun_reloaded_for_build';
 
 /**
  * Silent Background Cache & Asset Invalidation Engine
@@ -50,6 +53,16 @@ export async function clearBrowserCacheInBackground(targetBuildId?: string): Pro
         const cacheKeys = await window.caches.keys();
         await Promise.all(cacheKeys.map((key) => window.caches.delete(key)));
       } catch (e) {
+        // Silent error handling
+      }
+    }
+
+    // Ask any active Service Worker to check for an updated sw.js immediately
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      try {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((reg) => reg.update().catch(() => {})));
+      } catch {
         // Silent error handling
       }
     }
@@ -116,12 +129,44 @@ export function useVersionCheck(options: UseVersionCheckOptions = {}): VersionCh
         if (hasMismatch) {
           setIsUpdateAvailable(true);
           
-          // Silently purge stale cache storage in the background for fresh assets
+          // Silently purge stale cache storage and trigger SW update check
           await clearBrowserCacheInBackground(data.buildId);
           
           // Trigger silent background data refresh callback if provided
           if (onMismatch) {
             onMismatch(data);
+          }
+
+          // On production web browsers (never dev/preview/checkout/active typing),
+          // perform a single loop-protected reload per newly deployed buildId so
+          // all browsers converge on the live Cloud Run release immediately.
+          if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+            const activeTag = document.activeElement?.tagName?.toLowerCase() || '';
+            const hasActiveInputFocus =
+              activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select';
+            let lastReloadedBuildId: string | null = null;
+            try {
+              lastReloadedBuildId = window.sessionStorage?.getItem(STORAGE_RELOADED_FOR_BUILD) || null;
+            } catch {}
+
+            if (
+              shouldAutoReloadForNewBuild({
+                clientBuildId: CLIENT_BUILD_ID,
+                serverBuildId: data.buildId,
+                isDev: Boolean(import.meta.env.DEV),
+                isNativeApp: Capacitor.isNativePlatform(),
+                hostname: window.location.hostname,
+                pathname: window.location.pathname,
+                hasActiveInputFocus,
+                lastReloadedBuildId
+              })
+            ) {
+              try {
+                window.sessionStorage?.setItem(STORAGE_RELOADED_FOR_BUILD, data.buildId);
+              } catch {}
+              window.location.reload();
+              return true;
+            }
           }
 
           return true;

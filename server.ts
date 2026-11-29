@@ -63,6 +63,18 @@ import {
   rotateInternalPhoneUserPasswords
 } from "./src/utils/internalPasswordRotation";
 import { createSupabaseRuntimeStore } from "./src/utils/supabaseRuntimeStore";
+import {
+  NO_STORE_CACHE_HEADERS,
+  isHashedImmutableAsset,
+  isNoCacheStaticAsset
+} from "./src/utils/cacheConsistencyHelper";
+
+function applyNoStoreHeaders(res: express.Response): void {
+  for (const [header, value] of Object.entries(NO_STORE_CACHE_HEADERS)) {
+    res.setHeader(header, value);
+  }
+  res.setHeader("Surrogate-Control", "no-store");
+}
 import { DELIVERY_PARTNER_PUBLIC_COLUMNS } from "./src/utils/deliveryPartnerPolicy";
 import {
   verifySufficientStock,
@@ -2838,19 +2850,13 @@ async function startServer() {
   }
 
   app.get("/api/version", (req, res) => {
-    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0");
-    res.setHeader("Pragma", "no-cache");
-    res.setHeader("Expires", "0");
-    res.setHeader("Surrogate-Control", "no-store");
+    applyNoStoreHeaders(res);
     const versionInfo = getActiveVersionInfo();
     res.json(versionInfo);
   });
 
   app.get("/version.json", (req, res) => {
-    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0");
-    res.setHeader("Pragma", "no-cache");
-    res.setHeader("Expires", "0");
-    res.setHeader("Surrogate-Control", "no-store");
+    applyNoStoreHeaders(res);
     const versionInfo = getActiveVersionInfo();
     res.json(versionInfo);
   });
@@ -12637,8 +12643,35 @@ Knowledge Base & Service Details:
   const isProduction = process.env.NODE_ENV === "production" || isCompiledBundle;
 
   const publicPath = path.join(process.cwd(), "public");
+
+  // Always serve /sw.js with strict no-store headers so browsers & Cloudflare never pin stale Service Workers
+  app.get("/sw.js", (_req, res, next) => {
+    const swCandidates = isProduction
+      ? [path.join(distPath, "sw.js"), path.join(publicPath, "sw.js")]
+      : [path.join(publicPath, "sw.js"), path.join(distPath, "sw.js")];
+    const swFile = swCandidates.find((candidate) => fs.existsSync(candidate));
+    if (!swFile) return next();
+    applyNoStoreHeaders(res);
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Service-Worker-Allowed", "/");
+    return res.sendFile(swFile, { cacheControl: false });
+  });
+
   if (fs.existsSync(publicPath)) {
-    app.use(express.static(publicPath));
+    app.use(
+      express.static(publicPath, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (isNoCacheStaticAsset(filePath)) {
+            applyNoStoreHeaders(res);
+          } else if (isHashedImmutableAsset(filePath)) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          } else {
+            res.setHeader("Cache-Control", "public, max-age=3600, must-revalidate");
+          }
+        }
+      })
+    );
   }
 
   if (!isProduction) {
@@ -12750,7 +12783,7 @@ Knowledge Base & Service Details:
           );
 
           res.setHeader("Content-Type", "text/html; charset=utf-8");
-          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          applyNoStoreHeaders(res);
           return res.status(200).send(injectedHtml);
         } catch (prerenderErr) {
           console.warn("[Dev SEO Prerender] Fallback notice:", prerenderErr);
@@ -12789,15 +12822,13 @@ Knowledge Base & Service Details:
       express.static(distPath, {
         index: false,
         setHeaders: (res, filePath) => {
-          if (filePath.endsWith(".html")) {
-            // HTML files should never be cached permanently so updates reflect instantly
-            res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-            res.setHeader("Pragma", "no-cache");
-            res.setHeader("Expires", "0");
-          } else if (filePath.match(/\.(js|css|woff2?|png|jpe?g|gif|svg|webp|ico)$/i)) {
+          if (isNoCacheStaticAsset(filePath)) {
+            // Entry HTML, sw.js, version.json, and manifests must never be cached by browsers or Cloudflare
+            applyNoStoreHeaders(res);
+          } else if (isHashedImmutableAsset(filePath)) {
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
           } else {
-            res.setHeader("Cache-Control", "public, max-age=86400");
+            res.setHeader("Cache-Control", "public, max-age=3600, must-revalidate");
           }
         }
       })
@@ -12887,7 +12918,7 @@ Knowledge Base & Service Details:
           );
 
           res.setHeader("Content-Type", "text/html; charset=utf-8");
-          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          applyNoStoreHeaders(res);
           return res.status(200).send(injectedHtml);
         } catch (prerenderErr) {
           console.warn("[Prod SEO Prerender] Fallback notice:", prerenderErr);
@@ -12896,10 +12927,10 @@ Knowledge Base & Service Details:
       }
     );
 
-    // 3. Fallback SPA serving with no-cache header
+    // 3. Fallback SPA serving with no-store header (cacheControl: false prevents sendFile overriding Cache-Control)
     app.get("*", (req, res) => {
-      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-      res.sendFile(path.join(distPath, "index.html"));
+      applyNoStoreHeaders(res);
+      res.sendFile(path.join(distPath, "index.html"), { cacheControl: false });
     });
   }
 
