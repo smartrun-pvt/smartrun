@@ -20,15 +20,15 @@ export const LoginHeroBanner: React.FC<LoginHeroBannerProps> = ({
       data-fixed-android-hero={isAndroidApp ? 'true' : 'false'}
       data-fixed-mobile-hero="true"
       onClick={isKeyboardOpen ? onBackdropTap : undefined}
-      className={`absolute inset-0 z-0 sm:relative sm:inset-auto w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] ${
+      className={`relative z-0 flex-1 sm:flex-none min-h-[84px] sm:min-h-0 w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] ${
         isKeyboardOpen ? 'pointer-events-auto' : 'pointer-events-none'
-      } select-none overflow-hidden bg-[#ffcc00] sm:bg-transparent sm:rounded-b-3xl flex items-start sm:items-center justify-center opacity-100 sm:h-[clamp(215px,calc(100dvh-330px),440px)] xl:h-[clamp(260px,calc(100dvh-360px),515px)] 2xl:h-[clamp(320px,calc(100dvh-390px),640px)]`}
+      } select-none overflow-hidden bg-[#ffcc00] sm:rounded-b-3xl flex items-center justify-center opacity-100 sm:h-[clamp(215px,calc(100dvh-330px),440px)] xl:h-[clamp(260px,calc(100dvh-360px),515px)] 2xl:h-[clamp(320px,calc(100dvh-390px),640px)]`}
     >
       <div
         className={`w-full flex items-center justify-center transition-[padding,transform] duration-200 ease-out sm:px-4 sm:pt-20 sm:pb-4 xl:pt-28 xl:pb-6 2xl:pt-36 2xl:pb-6 ${
           isKeyboardOpen
-            ? 'px-14 pt-[max(calc(var(--safe-area-top,0px)+16px),60px)] pb-2 min-h-[104px] scale-[0.76] origin-center sm:scale-100 sm:min-h-0'
-            : 'px-4 pt-[max(calc(var(--safe-area-top,0px)+72px),96px)] pb-6'
+            ? 'px-14 pt-[max(var(--safe-area-top,env(safe-area-inset-top,0px)),28px)] pb-1 scale-[0.82] origin-center sm:scale-100'
+            : 'px-4 pt-[max(var(--safe-area-top,env(safe-area-inset-top,0px)),24px)] pb-2'
         }`}
       >
         <div className="relative inline-flex items-center justify-center">

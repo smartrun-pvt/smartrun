@@ -1,6 +1,8 @@
-import type { SavedAddress } from '../types';
+import type { KolkataArea, SavedAddress } from '../types';
+import type { MapSearchResult } from '../services/maps/types';
 
 export const MAX_PROMPT_SAVED_ADDRESSES = 3;
+export const MAX_PROMPT_SEARCH_RESULTS = 5;
 
 export interface PromptSavedAddressesSelection {
   visibleAddresses: SavedAddress[];
@@ -10,7 +12,7 @@ export interface PromptSavedAddressesSelection {
 
 /**
  * Selects up to `maxCount` (default 3) saved addresses to show inside the startup
- * Current Location popup below the manual search bar.
+ * Current Location popup directly below the Current Location Enable card.
  * - Strictly returns empty when the user is not logged in.
  * - Filters invalid entries and deduplicates by address id.
  * - Prioritizes the currently active address first if present in the user's saved list.
@@ -79,4 +81,52 @@ export function formatPromptSavedAddressLine(addr: SavedAddress): string {
   }
 
   return parts.join(', ') || 'Kolkata';
+}
+
+/**
+ * Filters local Kolkata service areas into MapSearchResult items when online places
+ * autocomplete is unavailable or returns no matches for the inline pill search bar.
+ */
+export function buildPromptLocalSearchResults(
+  rawQuery: string,
+  areas: KolkataArea[],
+  maxResults = MAX_PROMPT_SEARCH_RESULTS
+): MapSearchResult[] {
+  const query = String(rawQuery || '').trim().slice(0, 120).toLowerCase();
+  if (!query || !Array.isArray(areas) || areas.length === 0 || maxResults <= 0) {
+    return [];
+  }
+
+  const matches: MapSearchResult[] = [];
+  for (const area of areas) {
+    if (!area || !area.name) continue;
+    const nameLower = area.name.toLowerCase();
+    const pin = String(area.pincode || '');
+    const streetLower = String(area.exactStreet || '').toLowerCase();
+    const zoneLower = String(area.zone || '').toLowerCase();
+
+    if (
+      nameLower.includes(query) ||
+      pin.includes(query) ||
+      streetLower.includes(query) ||
+      zoneLower.includes(query)
+    ) {
+      matches.push({
+        id: `prompt-area-${area.pincode}-${matches.length}`,
+        name: area.name,
+        building: area.name,
+        road: area.exactStreet || area.name,
+        area: area.name,
+        secondaryText: `${area.exactStreet ? `${area.exactStreet}, ` : ''}Kolkata, West Bengal • PIN ${area.pincode}`,
+        lat: area.lat || 22.5735,
+        lng: area.lng || 88.4331,
+        pincode: area.pincode,
+        provider: 'local'
+      });
+
+      if (matches.length >= maxResults) break;
+    }
+  }
+
+  return matches;
 }

@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { SavedAddress } from '../types.ts';
+import type { KolkataArea, SavedAddress } from '../types.ts';
 import {
   MAX_PROMPT_SAVED_ADDRESSES,
   selectPromptSavedAddresses,
-  formatPromptSavedAddressLine
+  formatPromptSavedAddressLine,
+  buildPromptLocalSearchResults
 } from './locationPromptAddresses.ts';
 
 function makeAddress(id: string, overrides: Partial<SavedAddress> = {}): SavedAddress {
@@ -102,4 +103,17 @@ test('formatPromptSavedAddressLine prefers houseName, falls back to houseFlat, a
     area: { name: '', pincode: '700001', zone: 'Central', hub: 'Central Hub', deliveryMinutes: 45, serviceable: true }
   });
   assert.equal(formatPromptSavedAddressLine(a3), 'Kolkata');
+});
+
+test('buildPromptLocalSearchResults matches area name, pincode, and street while respecting maxResults', () => {
+  const sampleAreas: KolkataArea[] = [
+    { name: 'Salt Lake Sector V', pincode: '700091', zone: 'East', hub: 'Salt Lake Hub', deliveryMinutes: 30, serviceable: true, exactStreet: 'Ring Road', lat: 22.5735, lng: 88.4331 },
+    { name: 'Kasba', pincode: '700042', zone: 'South', hub: 'Kasba Hub', deliveryMinutes: 20, serviceable: true, exactStreet: 'Rashbehari Connector', lat: 22.5176, lng: 88.3832 },
+    { name: 'Park Street', pincode: '700016', zone: 'Central', hub: 'Central Hub', deliveryMinutes: 25, serviceable: true, exactStreet: 'Mother Teresa Sarani', lat: 22.5551, lng: 88.3515 }
+  ];
+
+  assert.deepEqual(buildPromptLocalSearchResults('   ', sampleAreas), []);
+  assert.equal(buildPromptLocalSearchResults('700042', sampleAreas)[0]?.name, 'Kasba');
+  assert.equal(buildPromptLocalSearchResults('rashbehari', sampleAreas)[0]?.pincode, '700042');
+  assert.equal(buildPromptLocalSearchResults('7000', sampleAreas, 2).length, 2);
 });

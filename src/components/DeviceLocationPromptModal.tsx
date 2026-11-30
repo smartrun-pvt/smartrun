@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   MapPin,
@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { KolkataArea, SavedAddress } from '../types';
 import { KOLKATA_AREAS } from '../data/kolkataAreas';
+import type { MapSearchResult } from '../services/maps/types';
 import { ACTIVE_SAVED_ADDRESS_KEY, getActiveAddressStorageKey, safeSetItem, safeRemoveItem } from '../services/supabaseService';
 import { useBottomSheetDismiss } from '../hooks/useBottomSheetDismiss';
 import {
@@ -22,8 +23,10 @@ import {
 } from '../utils/geolocationHelper';
 import {
   MAX_PROMPT_SAVED_ADDRESSES,
+  MAX_PROMPT_SEARCH_RESULTS,
   selectPromptSavedAddresses,
-  formatPromptSavedAddressLine
+  formatPromptSavedAddressLine,
+  buildPromptLocalSearchResults
 } from '../utils/locationPromptAddresses';
 import { showToast } from '../utils/toast';
 
@@ -43,12 +46,21 @@ export const DeviceLocationPromptModal = ({
   onClose,
   isLoggedIn = true,
   savedAddresses,
+  currentArea,
   activeAddress,
   onSelectArea,
   onOpenManualSearch
 }: DeviceLocationPromptModalProps) => {
   const [gpsLoading, setGpsLoading] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<MapSearchResult[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [selectingResultId, setSelectingResultId] = useState<string | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchSectionRef = useRef<HTMLDivElement>(null);
+  const searchSeqRef = useRef(0);
 
   // Drag down to dismiss on mobile
   const {
@@ -60,6 +72,59 @@ export const DeviceLocationPromptModal = ({
     onClose,
     disabled: !isOpen
   });
+
+  // Reset inline search state when popup closes
+  useEffect(() => {
+    if (!isOpen) {
+      searchSeqRef.current += 1;
+      setSearchQuery('');
+      setSearchResults([]);
+      setIsSearching(false);
+      setSelectingResultId(null);
+    }
+  }, [isOpen]);
+
+  // Live debounced search for the bottom pill-shaped search bar
+  useEffect(() => {
+    if (!isOpen) return;
+    const trimmed = searchQuery.trim().slice(0, 120);
+    const reqId = ++searchSeqRef.current;
+
+    if (!trimmed) {
+      setSearchResults([]);
+      setIsSearching(false);
+      return;
+    }
+
+    setIsSearching(true);
+    const timer = setTimeout(async () => {
+      try {
+        const { mapManager } = await import('../services/maps');
+        const bias =
+          currentArea?.lat && currentArea?.lng
+            ? { lat: currentArea.lat, lng: currentArea.lng }
+            : { lat: 22.5726, lng: 88.3639 };
+        const remoteResults = await mapManager.searchPlaces(trimmed, bias);
+        if (searchSeqRef.current !== reqId) return;
+
+        if (Array.isArray(remoteResults) && remoteResults.length > 0) {
+          setSearchResults(remoteResults.slice(0, MAX_PROMPT_SEARCH_RESULTS));
+          setIsSearching(false);
+          return;
+        }
+      } catch (err) {
+        console.warn('[DeviceLocationPromptModal] Inline search notice:', err);
+      }
+
+      if (searchSeqRef.current !== reqId) return;
+      setSearchResults(buildPromptLocalSearchResults(trimmed, KOLKATA_AREAS, MAX_PROMPT_SEARCH_RESULTS));
+      setIsSearching(false);
+    }, 220);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [isOpen, searchQuery, currentArea?.lat, currentArea?.lng]);
 
   if (!isOpen) return null;
 
@@ -141,6 +206,55 @@ export const DeviceLocationPromptModal = ({
     showToast(`Delivery address set to ${label}`, 'success');
     onSelectArea(addr.area, addr);
     onClose();
+  };
+
+  const handleSelectSearchResult = async (result: MapSearchResult) => {
+    if (selectingResultId) return;
+    setSelectingResultId(result.id);
+
+    try {
+      let lat = result.lat;
+      let lng = result.lng;
+      let pincode = result.pincode || '';
+
+      if (result.placeId && (!lat || !lng)) {
+        try {
+          const { mapManager } = await import('../services/maps');
+          const details = await Promise.race([
+            mapManager.getPlaceDetails(result.placeId),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+          ]);
+          if (details) {
+            lat = details.lat || lat;
+            lng = details.lng || lng;
+            if (details.pincode) pincode = details.pincode;
+          }
+        } catch (err) {
+          console.warn('[DeviceLocationPromptModal] Place details fallback:', err);
+        }
+      }
+
+      const finalLat = lat || 22.5735;
+      const finalLng = lng || 88.4331;
+      const streetLabel = result.name || result.road || result.area || '';
+      const appliedArea = resolveAreaFromCoordinates(finalLat, finalLng, streetLabel, pincode);
+
+      try {
+        safeRemoveItem(getActiveAddressStorageKey());
+        safeRemoveItem(ACTIVE_SAVED_ADDRESS_KEY);
+      } catch (e) {
+        console.error(e);
+      }
+
+      showToast(`Location set to ${appliedArea.exactStreet || appliedArea.name}`, 'success');
+      onSelectArea(appliedArea, undefined);
+      onClose();
+    } catch (err) {
+      console.warn('[DeviceLocationPromptModal] Select search result failed:', err);
+      showToast('Could not select that location. Please try another.', 'error');
+    } finally {
+      setSelectingResultId(null);
+    }
   };
 
   const {
@@ -266,27 +380,6 @@ export const DeviceLocationPromptModal = ({
             </button>
           </div>
 
-          {/* Card 2: Search location manually Bar */}
-          <button
-            type="button"
-            id="search-location-manually-trigger"
-            onClick={() => {
-              onClose();
-              onOpenManualSearch();
-            }}
-            className="w-full bg-white border border-slate-200/80 hover:border-slate-300 rounded-2xl px-3.5 py-3 transition-all shadow-[0_1px_4px_rgba(15,23,42,0.04)] hover:shadow-xs flex items-center justify-between text-left cursor-pointer group min-h-[54px]"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-full bg-rose-50 border border-rose-100/80 text-[#f43f5e] flex items-center justify-center shrink-0">
-                <Search className="w-4.5 h-4.5 stroke-[2.25]" />
-              </div>
-              <span className="text-sm font-medium text-slate-800 group-hover:text-slate-950 truncate">
-                Search location manually
-              </span>
-            </div>
-            <ChevronRight className="w-4.5 h-4.5 text-slate-400 group-hover:text-slate-700 group-hover:translate-x-0.5 transition-transform shrink-0" />
-          </button>
-
           {/* GPS Error message if permission denied or timed out */}
           {gpsError && (
             <div className="p-3 bg-amber-50 border border-amber-200/90 rounded-2xl text-amber-900 text-xs font-medium space-y-2">
@@ -303,8 +396,8 @@ export const DeviceLocationPromptModal = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onClose();
-                    onOpenManualSearch();
+                    searchInputRef.current?.focus();
+                    searchSectionRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
                   }}
                   className="px-2.5 py-1 bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-lg text-[11px] font-bold transition-colors cursor-pointer flex items-center gap-1"
                 >
@@ -315,9 +408,9 @@ export const DeviceLocationPromptModal = ({
             </div>
           )}
 
-          {/* Card 3: Saved Addresses (Shown only when logged in and saved addresses exist — max 3 shown) */}
+          {/* Card 2: Saved Addresses directly below Current Location (max 3 shown when logged in) */}
           {promptSavedAddresses.length > 0 && (
-            <div id="device-location-saved-addresses" className="space-y-2 pt-1">
+            <div id="device-location-saved-addresses" className="space-y-2 pt-0.5">
               <div className="flex items-center justify-between px-1">
                 <h4 className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                   Saved Addresses
@@ -384,6 +477,137 @@ export const DeviceLocationPromptModal = ({
               </div>
             </div>
           )}
+
+          {/* Card 3 (Last): Direct Pill-Shaped Search Location Manually Bar */}
+          <div ref={searchSectionRef} id="device-location-manual-search-section" className="space-y-2 pt-0.5">
+            <div
+              id="search-location-manually-trigger"
+              className="w-full rounded-full bg-slate-50/90 focus-within:bg-white border border-slate-200/90 focus-within:border-[#f43f5e]/60 focus-within:ring-2 focus-within:ring-rose-500/15 px-3.5 py-2 min-h-[50px] shadow-[0_1px_4px_rgba(15,23,42,0.04)] transition-all flex items-center gap-2.5"
+            >
+              <div className="w-8 h-8 rounded-full bg-rose-50 border border-rose-100/80 text-[#f43f5e] flex items-center justify-center shrink-0">
+                <Search className="w-4 h-4 stroke-[2.3]" />
+              </div>
+
+              <input
+                ref={searchInputRef}
+                id="search-location-manually-input"
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onFocus={() => {
+                  requestAnimationFrame(() => {
+                    searchSectionRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                  });
+                }}
+                placeholder="Search location manually"
+                aria-label="Search location manually"
+                enterKeyHint="search"
+                autoComplete="off"
+                maxLength={120}
+                className="w-full bg-transparent py-1 text-base sm:text-sm font-medium text-slate-900 placeholder:text-slate-500 focus:outline-none [&::-webkit-search-cancel-button]:hidden"
+              />
+
+              {isSearching ? (
+                <Loader2 className="w-4 h-4 text-[#f43f5e] animate-spin shrink-0 mr-1" />
+              ) : searchQuery.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchResults([]);
+                    searchInputRef.current?.focus();
+                  }}
+                  aria-label="Clear location search"
+                  className="w-6 h-6 rounded-full bg-slate-200/80 hover:bg-slate-300 text-slate-600 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5 stroke-[2.5]" />
+                </button>
+              ) : null}
+            </div>
+
+            {/* Live Inline Search Results Dropdown */}
+            {searchQuery.trim().length > 0 && (
+              <div
+                id="device-location-search-results"
+                className="bg-white rounded-2xl border border-slate-200/80 shadow-[0_6px_20px_-6px_rgba(15,23,42,0.12)] divide-y divide-slate-100 overflow-hidden"
+              >
+                {isSearching && searchResults.length === 0 ? (
+                  <div className="px-4 py-3.5 flex items-center gap-2.5 text-xs font-medium text-slate-500">
+                    <Loader2 className="w-3.5 h-3.5 text-[#f43f5e] animate-spin shrink-0" />
+                    <span>Searching locations...</span>
+                  </div>
+                ) : searchResults.length > 0 ? (
+                  <>
+                    <div className="max-h-52 overflow-y-auto divide-y divide-slate-100">
+                      {searchResults.map((result) => {
+                        const isSelecting = selectingResultId === result.id;
+                        return (
+                          <button
+                            key={result.id}
+                            type="button"
+                            disabled={Boolean(selectingResultId)}
+                            onClick={() => handleSelectSearchResult(result)}
+                            className="w-full px-3.5 py-2.5 hover:bg-slate-50 active:bg-rose-50/50 transition-colors flex items-center justify-between gap-3 text-left cursor-pointer disabled:opacity-60"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="w-8 h-8 rounded-full bg-rose-50 border border-rose-100/80 text-[#f43f5e] flex items-center justify-center shrink-0">
+                                {isSelecting ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <MapPin className="w-3.5 h-3.5" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                                  {result.name}
+                                </p>
+                                {result.secondaryText && (
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {result.secondaryText}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenManualSearch();
+                      }}
+                      className="w-full px-3.5 py-2.5 bg-slate-50/80 hover:bg-slate-100/80 transition-colors flex items-center justify-between text-xs font-bold text-[#f43f5e] cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Navigation className="w-3.5 h-3.5" />
+                        <span>Pick exact spot on map</span>
+                      </span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                ) : (
+                  <div className="px-4 py-3 flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-slate-500">
+                      No exact match found
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenManualSearch();
+                      }}
+                      className="text-xs font-bold text-[#f43f5e] hover:text-[#e11d48] cursor-pointer whitespace-nowrap"
+                    >
+                      Open map search
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
         </div>
       </div>
