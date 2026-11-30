@@ -82,8 +82,12 @@ test('Deprecated @capacitor/status-bar plugin is completely removed from Android
   });
 });
 
-test('App version is set consistently to 15 (1.1.4) and keeps canonical package in.smartrun.app', () => {
+test('App version is set consistently to 16 (1.1.5), targets API 36, and passes Play Store release checks', () => {
   const buildGradle = readText('android/app/build.gradle');
+  const variablesGradle = readText('android/variables.gradle');
+  const manifest = readText('android/app/src/main/AndroidManifest.xml');
+  const networkSecurity = readText('android/app/src/main/res/xml/network_security_config.xml');
+  const proguard = readText('android/app/proguard-rules.pro');
   const packageJson = JSON.parse(readText('package.json'));
   const viteConfig = readText('vite.config.ts');
   const versionTs = readText('src/version.ts');
@@ -91,12 +95,25 @@ test('App version is set consistently to 15 (1.1.4) and keeps canonical package 
 
   assert.match(buildGradle, /applicationId\s+"in\.smartrun\.app"/);
   assert.equal(buildGradle.includes('com.girirajpower.buildnow'), false);
-  assert.match(buildGradle, /versionCode\s+15\b/);
-  assert.match(buildGradle, /versionName\s+"1\.1\.4"/);
+  assert.match(buildGradle, /versionCode\s+16\b/);
+  assert.match(buildGradle, /versionName\s+"1\.1\.5"/);
+  assert.match(buildGradle, /debuggable\s+false/);
+  assert.match(buildGradle, /minifyEnabled\s+true/);
+  assert.match(buildGradle, /shrinkResources\s+true/);
+  assert.match(variablesGradle, /compileSdkVersion\s*=\s*36\b/);
+  assert.match(variablesGradle, /targetSdkVersion\s*=\s*36\b/);
 
-  assert.equal(packageJson.version, '1.1.4');
-  assert.match(viteConfig, /APP_VERSION_CODE\s*=\s*15\b/);
-  assert.match(versionTs, /APP_VERSION_CODE\s*=\s*15\b/);
-  assert.equal(publicVersionJson.version, '1.1.4');
-  assert.equal(publicVersionJson.versionCode, 15);
+  // Android 16 adaptive screen & Play Store security hardening
+  assert.match(manifest, /android:allowBackup="false"/);
+  assert.equal(manifest.includes('android:screenOrientation='), false);
+  assert.equal(manifest.includes('android:resizeableActivity="false"'), false);
+  assert.match(networkSecurity, /cleartextTrafficPermitted="false"/);
+  assert.match(proguard, /in\.smartrun\.app\.MainActivity\$\*/);
+  assert.match(proguard, /com\.google\.android\.play\.core\.appupdate\.\*\*/);
+
+  assert.equal(packageJson.version, '1.1.5');
+  assert.match(viteConfig, /APP_VERSION_CODE\s*=\s*16\b/);
+  assert.match(versionTs, /APP_VERSION_CODE\s*=\s*16\b/);
+  assert.equal(publicVersionJson.version, '1.1.5');
+  assert.equal(publicVersionJson.versionCode, 16);
 });

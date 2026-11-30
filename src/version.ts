@@ -6,14 +6,14 @@
 export const APP_VERSION =
   typeof __APP_VERSION__ !== 'undefined'
     ? __APP_VERSION__
-    : '1.1.4';
+    : '1.1.5';
 
-export const APP_VERSION_CODE = 15;
+export const APP_VERSION_CODE = 16;
 
 export const CLIENT_BUILD_ID =
   typeof __APP_BUILD_ID__ !== 'undefined' && __APP_BUILD_ID__
     ? __APP_BUILD_ID__
-    : `build_${APP_VERSION}_15`;
+    : `build_${APP_VERSION}_16`;
 
 export const BUILD_TIMESTAMP =
   typeof __BUILD_TIMESTAMP__ !== 'undefined'

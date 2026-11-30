@@ -2670,7 +2670,7 @@ async function startServer() {
       openapi: "3.1.0",
       info: {
         title: "SmartRun Express Electricals & Construction API",
-        version: "1.1.4",
+        version: "1.1.5",
         description: "Public catalog, product lookup, and discovery feeds for SmartRun Kolkata (in.smartrun.app)."
       },
       servers: [{ url: "https://www.smartrun.in" }],
@@ -2823,8 +2823,8 @@ async function startServer() {
           if (parsed && parsed.buildId) {
             return {
               success: true,
-              version: parsed.version || process.env.npm_package_version || "1.1.4",
-              versionCode: parsed.versionCode || 15,
+              version: parsed.version || process.env.npm_package_version || "1.1.5",
+              versionCode: parsed.versionCode || 16,
               buildId: parsed.buildId,
               builtAt: parsed.builtAt || SERVER_BOOT_TIME,
               serverStartedAt: SERVER_BOOT_TIME,
@@ -2838,11 +2838,11 @@ async function startServer() {
       console.warn("[Server Version Check Notice]:", err);
     }
 
-    const fallbackBuildId = process.env.BUILD_ID || process.env.VITE_APP_BUILD_ID || `v1.1.4-15-${SERVER_BOOT_TIME}`;
+    const fallbackBuildId = process.env.BUILD_ID || process.env.VITE_APP_BUILD_ID || `v1.1.5-16-${SERVER_BOOT_TIME}`;
     return {
       success: true,
-      version: process.env.npm_package_version || "1.1.4",
-      versionCode: 15,
+      version: process.env.npm_package_version || "1.1.5",
+      versionCode: 16,
       buildId: fallbackBuildId,
       builtAt: SERVER_BOOT_TIME,
       serverStartedAt: SERVER_BOOT_TIME,
