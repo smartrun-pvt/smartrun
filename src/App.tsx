@@ -127,6 +127,7 @@ import { attachSafeAreaListeners, syncSafeAreaCssVariables } from './utils/safeA
 import { navigateBackSafely, recordAppRouteVisit } from './utils/navigationHistory';
 import { buildLoginRedirectUrl } from './utils/guestAccessPolicy';
 import { SESSION_EXPIRED_EVENT, shouldRedirectToLoginOnRefreshFailure } from './utils/phoneSessionSecurity';
+import { mergeStableUserProfile, normalizeStablePhone } from './utils/profileStability';
 
 export default function App() {
   const navigate = useNavigate();
@@ -412,6 +413,8 @@ export default function App() {
 
   const activeUserIdRef = useRef<string | null>(getSavedUserProfile()?.id || null);
   const isLoggingOutRef = useRef<boolean>(false);
+  const subscribedUserIdRef = useRef<string | null>(null);
+  const lastProfileFocusSyncAtRef = useRef<number>(0);
 
   const isAuthenticated = Boolean(!isLoggingOut && !isLoggingOutRef.current && activeUserIdRef.current && userProfile?.id);
   const unsubscribeOrdersRef = useRef<(() => void) | null>(null);
@@ -421,6 +424,11 @@ export default function App() {
   // Initialize stored user profile, auth listener, live orders & saved addresses
   useEffect(() => {
     const setupUserSubscriptions = (userId?: string) => {
+      // Avoid tearing down and recreating active subscriptions for the exact same user
+      if (userId && subscribedUserIdRef.current === userId && unsubscribeProfileRef.current) {
+        return;
+      }
+
       if (unsubscribeOrdersRef.current) {
         unsubscribeOrdersRef.current();
         unsubscribeOrdersRef.current = null;
@@ -436,9 +444,12 @@ export default function App() {
 
       // For guests or logged out users, cancel realtime listeners and load local cart
       if (!userId) {
+        subscribedUserIdRef.current = null;
         setCartItems(getLocalCartItems());
         return;
       }
+
+      subscribedUserIdRef.current = userId;
 
       unsubscribeOrdersRef.current = subscribeToOrders((allOrders) => {
         setOrders(allOrders);
@@ -454,27 +465,21 @@ export default function App() {
           if (isLoggingOutRef.current || isUserLoggingOut() || !activeUserIdRef.current) return;
           setUserProfile((prev) => {
             if (isLoggingOutRef.current || isUserLoggingOut() || !activeUserIdRef.current) return null;
-            const updatedPhone = cleanPhoneAutofill(freshData.phone || prev?.phone || '');
-            const updated: UserProfile = {
-              ...(prev || ({} as UserProfile)),
+            return mergeStableUserProfile(prev, {
               ...freshData,
               id: userId,
-              name: freshData.name || prev?.name || 'Customer',
-              phone: updatedPhone,
-              email: freshData.email || prev?.email || '',
-              dob: freshData.dob || prev?.dob || '',
-              photoURL: freshData.photoURL || prev?.photoURL,
-              walletBalance: freshData.walletBalance ?? prev?.walletBalance ?? 0,
-              refundBalance: freshData.refundBalance ?? prev?.refundBalance ?? 0,
-              cashbackBalance: freshData.cashbackBalance ?? prev?.cashbackBalance ?? 0,
-            };
-            return updated;
+              phone: freshData.phone !== undefined ? cleanPhoneAutofill(freshData.phone) : undefined
+            });
           });
           if (freshData.phone) {
-            setUserPhone(cleanPhoneAutofill(freshData.phone));
+            const nextPhone = normalizeStablePhone(cleanPhoneAutofill(freshData.phone));
+            if (nextPhone) {
+              setUserPhone((prev) => (prev === nextPhone ? prev : nextPhone));
+            }
           }
-          if (freshData.name) {
-            setUserName(freshData.name);
+          if (freshData.name && freshData.name.trim()) {
+            const nextName = freshData.name.trim();
+            setUserName((prev) => (prev === nextName ? prev : nextName));
           }
         });
       }
@@ -493,29 +498,30 @@ export default function App() {
       if (isLoggingOutRef.current || isUserLoggingOut() || !activeUserIdRef.current) return;
       const targetUid = activeUserIdRef.current;
       if (targetUid && document.visibilityState === 'visible') {
+        const nowMs = Date.now();
+        if (nowMs - lastProfileFocusSyncAtRef.current < 5000) {
+          return;
+        }
+        lastProfileFocusSyncAtRef.current = nowMs;
+
         fetchUserProfileFromSupabase(targetUid).then((cloudProf) => {
           if (isLoggingOutRef.current || isUserLoggingOut() || !activeUserIdRef.current || activeUserIdRef.current !== targetUid) return;
           if (cloudProf) {
             setUserProfile((prev) => {
               if (isLoggingOutRef.current || isUserLoggingOut() || !activeUserIdRef.current) return null;
-              const mergedPhone = cleanPhoneAutofill(cloudProf.phone || prev?.phone || '');
-              const merged: UserProfile = {
-                ...(prev || ({} as UserProfile)),
+              return mergeStableUserProfile(prev, {
                 ...cloudProf,
                 id: targetUid,
-                name: cloudProf.name || prev?.name || 'Customer',
-                phone: mergedPhone,
-                email: cloudProf.email || prev?.email || '',
-                dob: cloudProf.dob || prev?.dob || '',
-                photoURL: cloudProf.photoURL || prev?.photoURL,
-                walletBalance: cloudProf.walletBalance ?? prev?.walletBalance ?? 0,
-                refundBalance: cloudProf.refundBalance ?? prev?.refundBalance ?? 0,
-                cashbackBalance: cloudProf.cashbackBalance ?? prev?.cashbackBalance ?? 0,
-              };
-              return merged;
+                phone: cloudProf.phone ? cleanPhoneAutofill(cloudProf.phone) : undefined
+              });
             });
-            if (cloudProf.phone) setUserPhone(cleanPhoneAutofill(cloudProf.phone));
-            if (cloudProf.name) setUserName(cloudProf.name);
+            if (cloudProf.phone) {
+              const nextPhone = normalizeStablePhone(cleanPhoneAutofill(cloudProf.phone));
+              if (nextPhone) setUserPhone((prev) => (prev === nextPhone ? prev : nextPhone));
+            }
+            if (cloudProf.name) {
+              setUserName((prev) => (prev === cloudProf.name ? prev : cloudProf.name));
+            }
           }
         }).catch(() => {});
 
@@ -643,7 +649,7 @@ export default function App() {
           refundBalance: validLocal?.refundBalance || 0,
           cashbackBalance: validLocal?.cashbackBalance || 0
         };
-        setUserProfile(prof);
+        setUserProfile((prev) => mergeStableUserProfile(prev, prof));
         fetchUserProfileFromSupabase(effectiveUserId)
           .then((cloudProf) => {
             if (cloudProf && !isLoggingOutRef.current && !isUserLoggingOut() && activeUserIdRef.current === effectiveUserId) {
@@ -671,27 +677,30 @@ export default function App() {
                 refundBalance: cloudProf.refundBalance ?? prof.refundBalance,
                 cashbackBalance: cloudProf.cashbackBalance ?? prof.cashbackBalance,
               };
-              setUserProfile(merged);
-              safeSetItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(merged));
+              setUserProfile((prev) => mergeStableUserProfile(prev, merged));
+              const persisted = mergeStableUserProfile(validLocal, merged);
+              safeSetItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(persisted));
               if (scope) {
-                safeSetItem(`giriraj_profile_${scope}`, JSON.stringify(merged));
+                safeSetItem(`giriraj_profile_${scope}`, JSON.stringify(persisted));
               }
-              if (merged.phone) {
-                setUserPhone(cleanPhoneAutofill(merged.phone));
-              } else {
-                setUserPhone(null);
+              if (persisted.phone) {
+                const stablePhone = normalizeStablePhone(persisted.phone);
+                setUserPhone((prev) => (prev === stablePhone ? prev : stablePhone));
               }
-              if (merged.name) {
-                setUserName(merged.name);
+              if (persisted.name) {
+                setUserName((prev) => (prev === persisted.name ? prev : persisted.name));
               }
             }
           })
           .catch((err) => {
             console.debug('[Supabase] Background profile fetch skipped/failed:', err);
           });
-        setUserPhone(phone ? cleanPhoneAutofill(phone) : null);
-        setUserName(name);
-        setupUserSubscriptions(user.id);
+        if (phone) {
+          const initialPhone = normalizeStablePhone(cleanPhoneAutofill(phone));
+          setUserPhone((prev) => (prev === initialPhone ? prev : initialPhone));
+        }
+        setUserName((prev) => (prev === name ? prev : name));
+        setupUserSubscriptions(effectiveUserId);
         syncStoredPushTokenToSupabase(effectiveUserId || user.id);
       } else if (sessionExpired) {
         handleExpiredSessionRedirect();
@@ -703,9 +712,12 @@ export default function App() {
             activeUserIdRef.current = savedUid;
             const scope = `uid_${savedUid}`;
             setActiveUserScope(scope);
-            setUserProfile(saved);
-            if (saved.phone) setUserPhone(cleanPhoneAutofill(saved.phone));
-            if (saved.name) setUserName(saved.name);
+            setUserProfile((prev) => mergeStableUserProfile(prev, saved));
+            if (saved.phone) {
+              const savedPhone = normalizeStablePhone(cleanPhoneAutofill(saved.phone));
+              setUserPhone((prev) => (prev === savedPhone ? prev : savedPhone));
+            }
+            if (saved.name) setUserName((prev) => (prev === saved.name ? prev : saved.name));
             setupUserSubscriptions(savedUid);
             return;
           }
@@ -832,56 +844,68 @@ export default function App() {
           refundBalance: validLocal?.refundBalance || 0,
           cashbackBalance: validLocal?.cashbackBalance || 0
         };
-        setUserProfile(prof);
-        fetchUserProfileFromSupabase(effectiveUserId)
-          .then((cloudProf) => {
-            if (cloudProf && !isLoggingOutRef.current && !isUserLoggingOut() && activeUserIdRef.current === effectiveUserId) {
-              let mergedPhone = cleanPhoneAutofill(cloudProf.phone || prof.phone);
-              if (!isUserAdmin && (mergedPhone === '8777400280' || mergedPhone.endsWith('8777400280'))) {
-                mergedPhone = '';
-              }
-              let mergedName = sanitizeCustomerName(cloudProf.name) || sanitizeCustomerName(prof.name) || 'Customer';
-              let mergedPhoto = (!isUserAdmin && (userMeta.avatar_url || userMeta.picture)) ? (userMeta.avatar_url || userMeta.picture) : (cloudProf.photoURL || prof.photoURL);
+        setUserProfile((prev) => mergeStableUserProfile(prev, prof));
 
-              const cloudEmailClean =
-                cloudProf.email && !cloudProf.email.includes('@girirajpower.internal') ? cloudProf.email : '';
-              const resolvedEmail = cloudEmailClean || prof.email || metaRealEmail || '';
-              const merged: UserProfile = {
-                ...prof,
-                ...cloudProf,
-                id: effectiveUserId,
-                name: mergedName,
-                phone: mergedPhone,
-                email: resolvedEmail,
-                emailVerified: Boolean(resolvedEmail),
-                dob: cloudProf.dob || prof.dob,
-                photoURL: mergedPhoto,
-                walletBalance: cloudProf.walletBalance ?? prof.walletBalance,
-                refundBalance: cloudProf.refundBalance ?? prof.refundBalance,
-                cashbackBalance: cloudProf.cashbackBalance ?? prof.cashbackBalance,
-              };
-              setUserProfile(merged);
-              safeSetItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(merged));
-              if (scope) {
-                safeSetItem(`giriraj_profile_${scope}`, JSON.stringify(merged));
+        // Skip redundant cloud re-fetch & subscription teardown on routine token refresh for the same active user
+        const isSameUserTokenRefresh =
+          event === 'TOKEN_REFRESHED' && activeUserIdRef.current === effectiveUserId && subscribedUserIdRef.current === effectiveUserId;
+
+        if (!isSameUserTokenRefresh) {
+          fetchUserProfileFromSupabase(effectiveUserId)
+            .then((cloudProf) => {
+              if (cloudProf && !isLoggingOutRef.current && !isUserLoggingOut() && activeUserIdRef.current === effectiveUserId) {
+                let mergedPhone = cleanPhoneAutofill(cloudProf.phone || prof.phone);
+                if (!isUserAdmin && (mergedPhone === '8777400280' || mergedPhone.endsWith('8777400280'))) {
+                  mergedPhone = '';
+                }
+                let mergedName = sanitizeCustomerName(cloudProf.name) || sanitizeCustomerName(prof.name) || 'Customer';
+                let mergedPhoto = (!isUserAdmin && (userMeta.avatar_url || userMeta.picture)) ? (userMeta.avatar_url || userMeta.picture) : (cloudProf.photoURL || prof.photoURL);
+
+                const cloudEmailClean =
+                  cloudProf.email && !cloudProf.email.includes('@girirajpower.internal') ? cloudProf.email : '';
+                const resolvedEmail = cloudEmailClean || prof.email || metaRealEmail || '';
+                const merged: UserProfile = {
+                  ...prof,
+                  ...cloudProf,
+                  id: effectiveUserId,
+                  name: mergedName,
+                  phone: mergedPhone,
+                  email: resolvedEmail,
+                  emailVerified: Boolean(resolvedEmail),
+                  dob: cloudProf.dob || prof.dob,
+                  photoURL: mergedPhoto,
+                  walletBalance: cloudProf.walletBalance ?? prof.walletBalance,
+                  refundBalance: cloudProf.refundBalance ?? prof.refundBalance,
+                  cashbackBalance: cloudProf.cashbackBalance ?? prof.cashbackBalance,
+                };
+                setUserProfile((prev) => mergeStableUserProfile(prev, merged));
+                const persisted = mergeStableUserProfile(validLocal, merged);
+                safeSetItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(persisted));
+                if (scope) {
+                  safeSetItem(`giriraj_profile_${scope}`, JSON.stringify(persisted));
+                }
+                if (persisted.phone) {
+                  const stablePhone = normalizeStablePhone(persisted.phone);
+                  setUserPhone((prev) => (prev === stablePhone ? prev : stablePhone));
+                }
+                if (persisted.name) {
+                  setUserName((prev) => (prev === persisted.name ? prev : persisted.name));
+                }
               }
-              if (merged.phone) {
-                setUserPhone(cleanPhoneAutofill(merged.phone));
-              } else {
-                setUserPhone(null);
-              }
-              if (merged.name) {
-                setUserName(merged.name);
-              }
-            }
-          })
-          .catch((err) => {
-            console.debug('[Supabase] Background profile fetch skipped/failed:', err);
-          });
-        setUserPhone(phone ? cleanPhoneAutofill(phone) : null);
-        setUserName(name);
-        setupUserSubscriptions(user.id);
-        syncStoredPushTokenToSupabase(effectiveUserId || user.id);
+            })
+            .catch((err) => {
+              console.debug('[Supabase] Background profile fetch skipped/failed:', err);
+            });
+        }
+        if (phone) {
+          const stablePhone = normalizeStablePhone(cleanPhoneAutofill(phone));
+          setUserPhone((prev) => (prev === stablePhone ? prev : stablePhone));
+        }
+        setUserName((prev) => (prev === name ? prev : name));
+        setupUserSubscriptions(effectiveUserId);
+        if (!isSameUserTokenRefresh) {
+          syncStoredPushTokenToSupabase(effectiveUserId || user.id);
+        }
 
         // Real-time security email notification on sign in for existing accounts
         if (event === 'SIGNED_IN' && email) {
@@ -1735,7 +1759,7 @@ export default function App() {
         promises.push(
           fetchUserProfileFromSupabase(currentUserId).then((cloudProf) => {
             if (cloudProf && !isLoggingOutRef.current && activeUserIdRef.current === currentUserId) {
-              setUserProfile((prev) => ({ ...prev, ...cloudProf }));
+              setUserProfile((prev) => mergeStableUserProfile(prev, { ...cloudProf, id: currentUserId }));
             }
           })
         );
@@ -1869,15 +1893,14 @@ export default function App() {
 
             setUserProfile((prev) => {
               if (isLoggingOutRef.current || !activeUserIdRef.current) return null;
-              return {
-                ...(prev || optimisticProf),
+              return mergeStableUserProfile(prev || optimisticProf, {
                 ...cloudProf,
                 id: targetUid,
                 phone: cleanPhoneAutofill(cloudProf.phone || finalPhone || prev?.phone || ''),
                 name: cloudProf.name || finalName || prev?.name || 'Customer',
                 email: cloudEmailClean || prev?.email || '',
                 emailVerified: Boolean(cloudEmailClean || prev?.emailVerified)
-              };
+              });
             });
           }
         }
@@ -1890,6 +1913,7 @@ export default function App() {
   const handleLogout = async () => {
     isLoggingOutRef.current = true;
     activeUserIdRef.current = null;
+    subscribedUserIdRef.current = null;
 
     // Reset session alert key so next login receives notification
     try {
@@ -2137,9 +2161,19 @@ export default function App() {
                   onOpenServices={() => navigate('/electrical')}
                   onProfileUpdated={(updated) => {
                     if (isLoggingOutRef.current || isUserLoggingOut() || !activeUserIdRef.current) return;
-                    setUserProfile(updated);
-                    setUserPhone(updated.phone || null);
-                    setUserName(updated.name || '');
+                    setUserProfile((prev) =>
+                      mergeStableUserProfile(prev, {
+                        ...updated,
+                        id: updated.id || activeUserIdRef.current || prev?.id || ''
+                      })
+                    );
+                    if (updated.phone) {
+                      const stablePhone = normalizeStablePhone(cleanPhoneAutofill(updated.phone));
+                      if (stablePhone) setUserPhone((prev) => (prev === stablePhone ? prev : stablePhone));
+                    }
+                    if (updated.name) {
+                      setUserName((prev) => (prev === updated.name ? prev : updated.name));
+                    }
                   }}
                   onLogout={handleLogout}
                 />

@@ -23,6 +23,11 @@ import {
   registerLocalOrderCancelSync,
   type CustomerCancelOrderRpcResult
 } from './orderCancelService';
+import {
+  mergeStableUserProfile,
+  normalizeStablePhone,
+  shouldRunOneTimeProfileHeal
+} from '../utils/profileStability';
 
 // Offline Sync Queue Types & Constants
 export interface PendingSyncItem {
@@ -1445,12 +1450,12 @@ export function onAuthStateChange(
     }
 
     if (user) {
-      const scope = getUserScopeKeyFromUser(user);
+      const userMeta = user.user_metadata || {};
+      const effectiveUserId = userMeta.master_user_id || userMeta.linked_user_id || user.id;
+      const scope = effectiveUserId ? `uid_${effectiveUserId}` : getUserScopeKeyFromUser(user);
       setActiveUserScope(scope);
 
       // Extract profile details strictly for this authenticated user
-      const userMeta = user.user_metadata || {};
-      const effectiveUserId = userMeta.master_user_id || userMeta.linked_user_id || user.id;
       const localProf = scope ? getSavedUserProfile(scope) : null;
       // VERIFY: Does localProf actually belong to THIS user?
       const localBelongsToUser =
@@ -1462,42 +1467,56 @@ export function onAuthStateChange(
 
       const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
       const isUserAdmin = Boolean(user.email && ADMIN_EMAILS.includes(user.email.toLowerCase()));
-      const adminNames = ['md hassan', 'md. hassan', 'hassan', 'mdhassan'];
 
-      let rawPhone = user.phone || userMeta.phone || validLocalProf?.phone || '';
+      let rawPhone = user.phone || userMeta.phone || userMeta.contact_number || validLocalProf?.phone || '';
       let phone = cleanPhoneAutofill(rawPhone);
       // Non-admin accounts must NEVER adopt or inherit the admin depot phone
       if (!isUserAdmin && (phone === '8777400280' || phone.endsWith('8777400280'))) {
         phone = '';
       }
 
-      let name =
+      const name =
         userMeta.full_name ||
         userMeta.name ||
         userMeta.custom_claims?.name ||
         validLocalProf?.name ||
-        (user.email ? user.email.split('@')[0] : 'Customer');
+        (user.email && !user.email.includes('@girirajpower.internal') ? user.email.split('@')[0] : 'Customer');
 
-      const rawEmail = user.email || userMeta.email || validLocalProf?.email || '';
+      const metaRealEmail =
+        userMeta.real_email && !userMeta.real_email.includes('@girirajpower.internal') ? userMeta.real_email : '';
+      const rawEmail =
+        (user.email && !user.email.includes('@girirajpower.internal') ? user.email : '') ||
+        metaRealEmail ||
+        userMeta.email ||
+        validLocalProf?.email ||
+        '';
       const email = rawEmail.includes('@girirajpower.internal') ? '' : rawEmail;
-      let photoURL = userMeta.avatar_url || userMeta.picture || validLocalProf?.photoURL || undefined;
+      const photoURL = userMeta.avatar_url || userMeta.picture || validLocalProf?.photoURL || undefined;
       const dob = userMeta.dob || userMeta.birth_date || userMeta.date_of_birth || validLocalProf?.dob || '';
-      const emailVerified = !!user.email_confirmed_at || !!user.confirmed_at;
+      const emailVerified = !!user.email_confirmed_at || !!user.confirmed_at || Boolean(email);
 
-      saveUserProfile(
-        {
-          phone,
-          name,
-          email,
-          photoURL,
-          dob,
-          emailVerified
-        },
-        scope || undefined
-      );
-
-      // Fetch the latest authoritative profile from Supabase rather than overwriting cloud with empty defaults
-      fetchUserProfileFromSupabase(user.id).catch((e) => console.debug('Background profile sync:', e));
+      // Update ONLY the local cache without writing back to Supabase Auth/DB or broadcasting
+      // (calling saveUserProfile/updateUser inside onAuthStateChange causes infinite USER_UPDATED flicker loops).
+      const cachedProfile = mergeStableUserProfile(validLocalProf, {
+        id: effectiveUserId,
+        phone,
+        name,
+        email,
+        photoURL,
+        dob,
+        emailVerified
+      });
+      if (scope) {
+        inMemoryProfiles.set(scope, cachedProfile);
+        safeSetItem(`giriraj_profile_${scope}`, JSON.stringify(cachedProfile));
+        safeSetItem(ACTIVE_USER_SCOPE_KEY, scope);
+      }
+      safeSetItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(cachedProfile));
+      const cachedCleanPhone = normalizeStablePhone(cachedProfile.phone);
+      if (cachedCleanPhone.length === 10) {
+        inMemoryProfiles.set(`phone_${cachedCleanPhone}`, cachedProfile);
+        safeSetItem(`giriraj_profile_phone_${cachedCleanPhone}`, JSON.stringify(cachedProfile));
+      }
     }
     callback(event, session, user);
   });
@@ -1512,7 +1531,8 @@ export function onAuthStateChange(
  */
 export async function syncUserProfileToSupabase(
   userId: string,
-  profile: { phone?: string; full_name?: string; email?: string; avatar_url?: string; dob?: string; address?: string }
+  profile: { phone?: string; full_name?: string; email?: string; avatar_url?: string; dob?: string; address?: string },
+  options?: { skipAuthMetadataUpdate?: boolean }
 ): Promise<{ success: boolean; error?: string }> {
   if (!userId) return { success: false, error: 'No user ID' };
 
@@ -1566,34 +1586,36 @@ export async function syncUserProfileToSupabase(
   }
 
   // 1. Update Supabase Auth User Metadata so it travels automatically with the session across devices
-  try {
-    const metaUpdates: Record<string, any> = {};
-    if (storedFcmToken) {
-      metaUpdates.fcm_token = storedFcmToken;
-      metaUpdates.push_token = storedFcmToken;
-    }
-    if (cleanPhone) metaUpdates.phone = cleanPhone;
-    if (profile.full_name) {
-      metaUpdates.full_name = profile.full_name;
-      metaUpdates.name = profile.full_name;
-    }
-    if (profile.email) metaUpdates.email = profile.email;
-    if (profile.avatar_url) {
-      metaUpdates.avatar_url = profile.avatar_url;
-      metaUpdates.picture = profile.avatar_url;
-    }
-    if (profile.dob) {
-      metaUpdates.dob = profile.dob;
-      metaUpdates.birth_date = profile.dob;
-      metaUpdates.date_of_birth = profile.dob;
-    }
-    if (profile.address) metaUpdates.address = profile.address;
+  if (!options?.skipAuthMetadataUpdate) {
+    try {
+      const metaUpdates: Record<string, any> = {};
+      if (storedFcmToken) {
+        metaUpdates.fcm_token = storedFcmToken;
+        metaUpdates.push_token = storedFcmToken;
+      }
+      if (cleanPhone) metaUpdates.phone = cleanPhone;
+      if (profile.full_name) {
+        metaUpdates.full_name = profile.full_name;
+        metaUpdates.name = profile.full_name;
+      }
+      if (profile.email) metaUpdates.email = profile.email;
+      if (profile.avatar_url) {
+        metaUpdates.avatar_url = profile.avatar_url;
+        metaUpdates.picture = profile.avatar_url;
+      }
+      if (profile.dob) {
+        metaUpdates.dob = profile.dob;
+        metaUpdates.birth_date = profile.dob;
+        metaUpdates.date_of_birth = profile.dob;
+      }
+      if (profile.address) metaUpdates.address = profile.address;
 
-    if (Object.keys(metaUpdates).length > 0) {
-      await supabase.auth.updateUser({ data: metaUpdates });
+      if (Object.keys(metaUpdates).length > 0) {
+        await supabase.auth.updateUser({ data: metaUpdates });
+      }
+    } catch (err) {
+      console.debug('Auth metadata update notice:', err);
     }
-  } catch (err) {
-    console.debug('Auth metadata update notice:', err);
   }
 
   // 2. Also sync to server API backup
@@ -1649,266 +1671,302 @@ export async function syncUserProfileToSupabase(
   return { success: true };
 }
 
+// Deduplicate concurrent profile fetches and guarantee corrupted-admin-data heal runs at most once per user
+const inFlightProfileFetches = new Map<string, Promise<UserProfile | null>>();
+const healedNonAdminProfileIds = new Set<string>();
+
 /**
  * Fetch profile directly from Supabase (`user_profiles`, `profiles`, and Auth user metadata)
  */
 export async function fetchUserProfileFromSupabase(userId: string): Promise<UserProfile | null> {
   if (!userId) return null;
 
-  try {
-    let cloudPhone = '';
-    let cloudName = '';
-    let cloudEmail = '';
-    let cloudAvatar: string | undefined = undefined;
-    let cloudDob: string | undefined = undefined;
-    let walletBal = 0;
-    let refundBal = 0;
-    let cashbackBal = 0;
-    let found = false;
+  const existingPromise = inFlightProfileFetches.get(userId);
+  if (existingPromise) {
+    return existingPromise;
+  }
 
-    // 1. Check user_profiles table (keyed on user_id)
+  const fetchPromise = (async (): Promise<UserProfile | null> => {
     try {
-      const { data, error } = await supabase
-        .from('user_profiles')
-        .select('*')
-        .eq('user_id', userId)
-        .maybeSingle();
+      let cloudPhone = '';
+      let cloudName = '';
+      let cloudEmail = '';
+      let cloudAvatar: string | undefined = undefined;
+      let cloudDob: string | undefined = undefined;
+      let walletBal = 0;
+      let refundBal = 0;
+      let cashbackBal = 0;
+      let found = false;
 
-      if (!error && data) {
-        found = true;
-        if (data.phone) cloudPhone = cleanPhoneAutofill(data.phone);
-        if (data.full_name || data.name) cloudName = data.full_name || data.name;
-        if (data.email) cloudEmail = data.email;
-        if (data.avatar_url || data.photo_url || data.picture) cloudAvatar = data.avatar_url || data.photo_url || data.picture;
-        if (data.dob || data.birth_date || data.date_of_birth) cloudDob = data.dob || data.birth_date || data.date_of_birth;
-        if (data.wallet_balance !== undefined) walletBal = Number(data.wallet_balance || 0);
-        if (data.refund_balance !== undefined) refundBal = Number(data.refund_balance || 0);
-        if (data.cashback_balance !== undefined) cashbackBal = Number(data.cashback_balance || 0);
-      }
-    } catch {}
-
-    // 2. Check profiles table (keyed on id)
-    try {
-      const { data, error } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', userId)
-        .maybeSingle();
-
-      if (!error && data) {
-        found = true;
-        if (data.phone && !cloudPhone) cloudPhone = cleanPhoneAutofill(data.phone);
-        if ((data.full_name || data.name) && !cloudName) cloudName = data.full_name || data.name;
-        if (data.email && !cloudEmail) cloudEmail = data.email;
-        if ((data.avatar_url || data.photo_url || data.picture) && !cloudAvatar) cloudAvatar = data.avatar_url || data.photo_url || data.picture;
-        if ((data.dob || data.birth_date || data.date_of_birth) && !cloudDob) cloudDob = data.dob || data.birth_date || data.date_of_birth;
-      }
-    } catch {}
-
-    // 3. Check Supabase Auth metadata for any phone, dob, name, avatar saved directly in auth session
-    try {
-      const { data: authData } = await supabase.auth.getUser();
-      if (authData?.user?.id === userId) {
-        const meta = authData.user.user_metadata || {};
-        const isInternalPhoneUser =
-          Boolean(authData.user.email?.includes('@girirajpower.internal')) ||
-          (!authData.user.email && Boolean(authData.user.phone));
-
-        if (isInternalPhoneUser) {
-          // Check if metadata has real_email from linked account
-          if (!cloudEmail && meta.real_email && !meta.real_email.includes('@girirajpower.internal')) {
-            cloudEmail = meta.real_email;
-            found = true;
-          }
-          if (cloudEmail && cloudEmail.includes('@girirajpower.internal')) {
-            cloudEmail = '';
-          }
-          if (!cloudPhone && (authData.user.phone || meta.phone || meta.contact_number)) {
-            cloudPhone = cleanPhoneAutofill(authData.user.phone || meta.phone || meta.contact_number);
-            found = true;
-          }
-          if (!cloudName && (meta.full_name || meta.name)) {
-            cloudName = meta.full_name || meta.name;
-            found = true;
-          }
-          if (!cloudName) {
-            cloudName = 'Customer';
-            found = true;
-          }
-        } else {
-          if (!cloudPhone && (authData.user.phone || meta.phone || meta.contact_number)) {
-            cloudPhone = cleanPhoneAutofill(authData.user.phone || meta.phone || meta.contact_number);
-            found = true;
-          }
-          if (!cloudName && (meta.full_name || meta.name)) {
-            cloudName = meta.full_name || meta.name;
-            found = true;
-          }
-          if (!cloudEmail && authData.user.email && !authData.user.email.includes('@girirajpower.internal')) {
-            cloudEmail = authData.user.email;
-            found = true;
-          }
-        }
-
-        if (!cloudDob && (meta.dob || meta.birth_date || meta.date_of_birth)) {
-          cloudDob = meta.dob || meta.birth_date || meta.date_of_birth;
-          found = true;
-        }
-        if (!cloudAvatar && (meta.avatar_url || meta.picture || meta.photoURL)) {
-          cloudAvatar = meta.avatar_url || meta.picture || meta.photoURL;
-          found = true;
-        }
-      }
-    } catch {}
-
-    // 4. Cross-account resolution: Check by phone or email if either is missing
-    try {
-      const cleanPhone = cloudPhone ? cloudPhone.replace(/\D/g, '').slice(-10) : '';
-      const formattedE164 = cleanPhone ? `+91${cleanPhone}` : '';
-
-      // If we have a verified phone but email is missing, query other user_profiles records with this phone
-      if (cleanPhone && !cloudEmail) {
-        const { data: pByPhone } = await supabase
-          .from('user_profiles')
-          .select('*')
-          .or(`phone.eq.${formattedE164},phone.eq.${cleanPhone},phone.ilike.%${cleanPhone}%`)
-          .order('updated_at', { ascending: false })
-          .limit(5);
-
-        if (pByPhone && pByPhone.length > 0) {
-          const matchWithEmail = pByPhone.find((p) => p.email && !p.email.includes('@girirajpower.internal'));
-          if (matchWithEmail) {
-            cloudEmail = matchWithEmail.email;
-            if ((!cloudName || cloudName.startsWith('Giriraj Member')) && (matchWithEmail.full_name || matchWithEmail.name)) {
-              cloudName = matchWithEmail.full_name || matchWithEmail.name;
-            }
-            if (!cloudAvatar && (matchWithEmail.avatar_url || matchWithEmail.photo_url)) {
-              cloudAvatar = matchWithEmail.avatar_url || matchWithEmail.photo_url;
-            }
-            if (!cloudDob && matchWithEmail.dob) cloudDob = matchWithEmail.dob;
-            found = true;
-          }
-        }
-      }
-
-      // If we have an email but phone is missing, query other user_profiles records with this email
-      if (cloudEmail && !cloudPhone && !cloudEmail.includes('@girirajpower.internal')) {
-        const { data: pByEmail } = await supabase
-          .from('user_profiles')
-          .select('*')
-          .ilike('email', cloudEmail.trim().toLowerCase())
-          .order('updated_at', { ascending: false })
-          .limit(5);
-
-        if (pByEmail && pByEmail.length > 0) {
-          const matchWithPhone = pByEmail.find((p) => p.phone);
-          if (matchWithPhone && matchWithPhone.phone) {
-            cloudPhone = cleanPhoneAutofill(matchWithPhone.phone);
-            if ((!cloudName || cloudName.startsWith('Giriraj Member')) && (matchWithPhone.full_name || matchWithPhone.name)) {
-              cloudName = matchWithPhone.full_name || matchWithPhone.name;
-            }
-            if (!cloudAvatar && (matchWithPhone.avatar_url || matchWithPhone.photo_url)) {
-              cloudAvatar = matchWithPhone.avatar_url || matchWithPhone.photo_url;
-            }
-            if (!cloudDob && matchWithPhone.dob) cloudDob = matchWithPhone.dob;
-            found = true;
-          }
-        }
-      }
-
-      // If still missing email, check orders placed under this phone
-      if (cleanPhone && !cloudEmail) {
-        const { data: oRows } = await supabase
-          .from('orders')
-          .select('customer_name, recipient_name, customer_email, recipient_email, updated_at')
-          .or(`phone.eq.${cleanPhone},phone.eq.${formattedE164},recipient_phone.eq.${cleanPhone},recipient_phone.eq.${formattedE164}`)
-          .order('updated_at', { ascending: false })
-          .limit(5);
-
-        if (oRows && oRows.length > 0) {
-          const oBest = oRows.find((o) => (o.customer_email || o.recipient_email) && !(o.customer_email || o.recipient_email).includes('@girirajpower.internal'));
-          if (oBest) {
-            const raw = (oBest.customer_email || oBest.recipient_email || '').trim().toLowerCase();
-            if (raw && !raw.includes('@girirajpower.internal')) {
-              cloudEmail = raw;
-              found = true;
-            }
-            if ((!cloudName || cloudName.startsWith('Giriraj Member')) && (oBest.customer_name || oBest.recipient_name)) {
-              cloudName = oBest.customer_name || oBest.recipient_name;
-              found = true;
-            }
-          }
-        }
-      }
-    } catch (e) {
-      console.debug('Cross-account profile resolution notice:', e);
-    }
-
-    if (cloudEmail && cloudEmail.includes('@girirajpower.internal')) {
-      cloudEmail = '';
-    }
-
-    const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-    const isThisUserAdmin = Boolean(cloudEmail && ADMIN_EMAILS.includes(cloudEmail.toLowerCase()));
-    const adminNames = ['md hassan', 'md. hassan', 'hassan', 'mdhassan'];
-
-    if (!isThisUserAdmin) {
-      // Auto-heal non-admin account if it was previously corrupted with the admin phone
-      if (cloudPhone === '8777400280' || cloudPhone === '+918777400280' || cloudPhone.endsWith('8777400280')) {
-        console.warn('Purging leaked admin phone from non-admin user:', cloudEmail);
-        cloudPhone = '';
-      }
-      // Revert name to user metadata or email prefix if corrupted with admin name
-      if (cloudName && adminNames.includes(cloudName.trim().toLowerCase())) {
-        try {
-          const { data: authData } = await supabase.auth.getUser();
-          const meta = authData?.user?.user_metadata || {};
-          cloudName = meta.full_name || meta.name || (cloudEmail ? cloudEmail.split('@')[0] : 'Customer');
-        } catch {
-          cloudName = cloudEmail ? cloudEmail.split('@')[0] : 'Customer';
-        }
-      }
-      // Restore genuine Google avatar if available
+      // 1. Check user_profiles table (keyed on user_id)
       try {
-        const { data: authData } = await supabase.auth.getUser();
-        const meta = authData?.user?.user_metadata || {};
-        if (meta.avatar_url || meta.picture) {
-          cloudAvatar = meta.avatar_url || meta.picture;
+        const { data, error } = await supabase
+          .from('user_profiles')
+          .select('*')
+          .eq('user_id', userId)
+          .maybeSingle();
+
+        if (!error && data) {
+          found = true;
+          if (data.phone) cloudPhone = cleanPhoneAutofill(data.phone);
+          if (data.full_name || data.name) cloudName = data.full_name || data.name;
+          if (data.email) cloudEmail = data.email;
+          if (data.avatar_url || data.photo_url || data.picture) cloudAvatar = data.avatar_url || data.photo_url || data.picture;
+          if (data.dob || data.birth_date || data.date_of_birth) cloudDob = data.dob || data.birth_date || data.date_of_birth;
+          if (data.wallet_balance !== undefined) walletBal = Number(data.wallet_balance || 0);
+          if (data.refund_balance !== undefined) refundBal = Number(data.refund_balance || 0);
+          if (data.cashback_balance !== undefined) cashbackBal = Number(data.cashback_balance || 0);
         }
       } catch {}
 
-      // Proactively heal and clean Supabase database rows so cloud data is corrected permanently
-      syncUserProfileToSupabase(userId, {
-        phone: cloudPhone,
-        full_name: cloudName,
-        email: cloudEmail || undefined,
-        avatar_url: cloudAvatar,
-        dob: cloudDob
-      }).catch(() => {});
-    }
+      // 2. Check profiles table (keyed on id)
+      try {
+        const { data, error } = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', userId)
+          .maybeSingle();
 
-    if (found) {
-      const mappedProfile: UserProfile = {
-        id: userId,
-        name: cloudName || 'Customer',
-        phone: cloudPhone,
-        email: cloudEmail,
-        emailVerified: Boolean(cloudEmail),
-        photoURL: cloudAvatar,
-        dob: cloudDob,
-        walletBalance: walletBal,
-        refundBalance: refundBal,
-        cashbackBalance: cashbackBal
-      };
+        if (!error && data) {
+          found = true;
+          if (data.phone && !cloudPhone) cloudPhone = cleanPhoneAutofill(data.phone);
+          if ((data.full_name || data.name) && !cloudName) cloudName = data.full_name || data.name;
+          if (data.email && !cloudEmail) cloudEmail = data.email;
+          if ((data.avatar_url || data.photo_url || data.picture) && !cloudAvatar) cloudAvatar = data.avatar_url || data.photo_url || data.picture;
+          if ((data.dob || data.birth_date || data.date_of_birth) && !cloudDob) cloudDob = data.dob || data.birth_date || data.date_of_birth;
+        }
+      } catch {}
 
-      const scope = `uid_${userId}`;
-      inMemoryProfiles.set(scope, mappedProfile);
-      return mappedProfile;
+      // 3. Check Supabase Auth metadata for any phone, dob, name, avatar saved directly in auth session
+      let cachedAuthMeta: Record<string, any> | null = null;
+      try {
+        const { data: authData } = await supabase.auth.getUser();
+        const authUser = authData?.user;
+        const authMeta = authUser?.user_metadata || {};
+        const matchesUserId =
+          Boolean(authUser) &&
+          (authUser!.id === userId ||
+            authMeta.master_user_id === userId ||
+            authMeta.linked_user_id === userId);
+        if (matchesUserId && authUser) {
+          cachedAuthMeta = authMeta;
+          const isInternalPhoneUser =
+            Boolean(authUser.email?.includes('@girirajpower.internal')) ||
+            (!authUser.email && Boolean(authUser.phone));
+
+          if (isInternalPhoneUser) {
+            if (!cloudEmail && authMeta.real_email && !authMeta.real_email.includes('@girirajpower.internal')) {
+              cloudEmail = authMeta.real_email;
+              found = true;
+            }
+            if (cloudEmail && cloudEmail.includes('@girirajpower.internal')) {
+              cloudEmail = '';
+            }
+            if (!cloudPhone && (authUser.phone || authMeta.phone || authMeta.contact_number)) {
+              cloudPhone = cleanPhoneAutofill(authUser.phone || authMeta.phone || authMeta.contact_number);
+              found = true;
+            }
+            if (!cloudName && (authMeta.full_name || authMeta.name)) {
+              cloudName = authMeta.full_name || authMeta.name;
+              found = true;
+            }
+            if (!cloudName) {
+              cloudName = 'Customer';
+              found = true;
+            }
+          } else {
+            if (!cloudPhone && (authUser.phone || authMeta.phone || authMeta.contact_number)) {
+              cloudPhone = cleanPhoneAutofill(authUser.phone || authMeta.phone || authMeta.contact_number);
+              found = true;
+            }
+            if (!cloudName && (authMeta.full_name || authMeta.name)) {
+              cloudName = authMeta.full_name || authMeta.name;
+              found = true;
+            }
+            if (!cloudEmail && authUser.email && !authUser.email.includes('@girirajpower.internal')) {
+              cloudEmail = authUser.email;
+              found = true;
+            }
+          }
+
+          if (!cloudDob && (authMeta.dob || authMeta.birth_date || authMeta.date_of_birth)) {
+            cloudDob = authMeta.dob || authMeta.birth_date || authMeta.date_of_birth;
+            found = true;
+          }
+          if (!cloudAvatar && (authMeta.avatar_url || authMeta.picture || authMeta.photoURL)) {
+            cloudAvatar = authMeta.avatar_url || authMeta.picture || authMeta.photoURL;
+            found = true;
+          }
+        }
+      } catch {}
+
+      // 4. Cross-account resolution: Check by phone or email if either is missing
+      try {
+        const cleanPhone = cloudPhone ? cloudPhone.replace(/\D/g, '').slice(-10) : '';
+        const formattedE164 = cleanPhone ? `+91${cleanPhone}` : '';
+
+        if (cleanPhone && !cloudEmail) {
+          const { data: pByPhone } = await supabase
+            .from('user_profiles')
+            .select('*')
+            .or(`phone.eq.${formattedE164},phone.eq.${cleanPhone},phone.ilike.%${cleanPhone}%`)
+            .order('updated_at', { ascending: false })
+            .limit(5);
+
+          if (pByPhone && pByPhone.length > 0) {
+            const matchWithEmail = pByPhone.find((p) => p.email && !p.email.includes('@girirajpower.internal'));
+            if (matchWithEmail) {
+              cloudEmail = matchWithEmail.email;
+              if ((!cloudName || cloudName.startsWith('Giriraj Member')) && (matchWithEmail.full_name || matchWithEmail.name)) {
+                cloudName = matchWithEmail.full_name || matchWithEmail.name;
+              }
+              if (!cloudAvatar && (matchWithEmail.avatar_url || matchWithEmail.photo_url)) {
+                cloudAvatar = matchWithEmail.avatar_url || matchWithEmail.photo_url;
+              }
+              if (!cloudDob && matchWithEmail.dob) cloudDob = matchWithEmail.dob;
+              found = true;
+            }
+          }
+        }
+
+        if (cloudEmail && !cloudPhone && !cloudEmail.includes('@girirajpower.internal')) {
+          const { data: pByEmail } = await supabase
+            .from('user_profiles')
+            .select('*')
+            .ilike('email', cloudEmail.trim().toLowerCase())
+            .order('updated_at', { ascending: false })
+            .limit(5);
+
+          if (pByEmail && pByEmail.length > 0) {
+            const matchWithPhone = pByEmail.find((p) => p.phone);
+            if (matchWithPhone && matchWithPhone.phone) {
+              cloudPhone = cleanPhoneAutofill(matchWithPhone.phone);
+              if ((!cloudName || cloudName.startsWith('Giriraj Member')) && (matchWithPhone.full_name || matchWithPhone.name)) {
+                cloudName = matchWithPhone.full_name || matchWithPhone.name;
+              }
+              if (!cloudAvatar && (matchWithPhone.avatar_url || matchWithPhone.photo_url)) {
+                cloudAvatar = matchWithPhone.avatar_url || matchWithPhone.photo_url;
+              }
+              if (!cloudDob && matchWithPhone.dob) cloudDob = matchWithPhone.dob;
+              found = true;
+            }
+          }
+        }
+
+        if (cleanPhone && !cloudEmail) {
+          const { data: oRows } = await supabase
+            .from('orders')
+            .select('customer_name, recipient_name, customer_email, recipient_email, updated_at')
+            .or(`phone.eq.${cleanPhone},phone.eq.${formattedE164},recipient_phone.eq.${cleanPhone},recipient_phone.eq.${formattedE164}`)
+            .order('updated_at', { ascending: false })
+            .limit(5);
+
+          if (oRows && oRows.length > 0) {
+            const oBest = oRows.find((o) => (o.customer_email || o.recipient_email) && !(o.customer_email || o.recipient_email).includes('@girirajpower.internal'));
+            if (oBest) {
+              const raw = (oBest.customer_email || oBest.recipient_email || '').trim().toLowerCase();
+              if (raw && !raw.includes('@girirajpower.internal')) {
+                cloudEmail = raw;
+                found = true;
+              }
+              if ((!cloudName || cloudName.startsWith('Giriraj Member')) && (oBest.customer_name || oBest.recipient_name)) {
+                cloudName = oBest.customer_name || oBest.recipient_name;
+                found = true;
+              }
+            }
+          }
+        }
+      } catch (e) {
+        console.debug('Cross-account profile resolution notice:', e);
+      }
+
+      if (cloudEmail && cloudEmail.includes('@girirajpower.internal')) {
+        cloudEmail = '';
+      }
+
+      const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
+      const isThisUserAdmin = Boolean(cloudEmail && ADMIN_EMAILS.includes(cloudEmail.toLowerCase()));
+      const adminNames = ['md hassan', 'md. hassan', 'hassan', 'mdhassan'];
+
+      let hadCorruptedAdminPhone = false;
+      let hadCorruptedAdminName = false;
+
+      if (!isThisUserAdmin) {
+        if (cloudPhone === '8777400280' || cloudPhone === '+918777400280' || cloudPhone.endsWith('8777400280')) {
+          console.warn('Purging leaked admin phone from non-admin user:', cloudEmail);
+          cloudPhone = '';
+          hadCorruptedAdminPhone = true;
+        }
+        if (cloudName && adminNames.includes(cloudName.trim().toLowerCase())) {
+          hadCorruptedAdminName = true;
+          cloudName = cachedAuthMeta?.full_name || cachedAuthMeta?.name || (cloudEmail ? cloudEmail.split('@')[0] : 'Customer');
+        }
+        if (cachedAuthMeta && (cachedAuthMeta.avatar_url || cachedAuthMeta.picture)) {
+          cloudAvatar = cachedAuthMeta.avatar_url || cachedAuthMeta.picture;
+        }
+
+        // Only run a one-time DB heal when actual corrupted admin data was detected (prevents infinite fetch->write->USER_UPDATED flicker loops)
+        if (
+          shouldRunOneTimeProfileHeal({
+            isUserAdmin: isThisUserAdmin,
+            userId,
+            hadCorruptedAdminPhone,
+            hadCorruptedAdminName,
+            alreadyHealedUserIds: healedNonAdminProfileIds
+          })
+        ) {
+          healedNonAdminProfileIds.add(userId);
+          syncUserProfileToSupabase(
+            userId,
+            {
+              phone: cloudPhone,
+              full_name: cloudName,
+              email: cloudEmail || undefined,
+              avatar_url: cloudAvatar,
+              dob: cloudDob
+            },
+            { skipAuthMetadataUpdate: true }
+          ).catch(() => {});
+        }
+      }
+
+      if (found) {
+        const scope = `uid_${userId}`;
+        const existingCached = inMemoryProfiles.get(scope) || null;
+        const mappedProfile = mergeStableUserProfile(
+          existingCached,
+          {
+            id: userId,
+            name: cloudName || 'Customer',
+            phone: normalizeStablePhone(cloudPhone),
+            email: cloudEmail,
+            emailVerified: Boolean(cloudEmail),
+            photoURL: cloudAvatar,
+            dob: cloudDob,
+            walletBalance: walletBal,
+            refundBalance: refundBal,
+            cashbackBalance: cashbackBal
+          },
+          { allowClearPhone: hadCorruptedAdminPhone }
+        );
+
+        inMemoryProfiles.set(scope, mappedProfile);
+        return mappedProfile;
+      }
+    } catch (err) {
+      console.warn('Error fetching profile from Supabase:', err);
     }
-  } catch (err) {
-    console.warn('Error fetching profile from Supabase:', err);
+    return null;
+  })();
+
+  inFlightProfileFetches.set(userId, fetchPromise);
+  try {
+    return await fetchPromise;
+  } finally {
+    if (inFlightProfileFetches.get(userId) === fetchPromise) {
+      inFlightProfileFetches.delete(userId);
+    }
   }
-  return null;
 }
 
 /**
@@ -2177,7 +2235,6 @@ export function subscribeToUserProfile(
           if (newRow.cashback_balance !== undefined) mapped.cashbackBalance = Number(newRow.cashback_balance);
 
           profileListeners.forEach((cb) => cb(mapped));
-          fetchUserProfileFromSupabase(userId);
         }
       )
       .on(
@@ -2193,13 +2250,11 @@ export function subscribeToUserProfile(
           if (newRow.dob || newRow.birth_date || newRow.date_of_birth) mapped.dob = newRow.dob || newRow.birth_date || newRow.date_of_birth;
 
           profileListeners.forEach((cb) => cb(mapped));
-          fetchUserProfileFromSupabase(userId);
         }
       )
       .on('broadcast', { event: 'profile_updated' }, ({ payload }) => {
         if (payload && (payload.userId === userId || payload.id === userId)) {
           profileListeners.forEach((cb) => cb(payload));
-          fetchUserProfileFromSupabase(userId);
         }
       })
       .subscribe();

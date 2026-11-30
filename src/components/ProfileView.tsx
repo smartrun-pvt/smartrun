@@ -37,6 +37,7 @@ import {
 import { getFavoriteProductIds, toggleProductFavorite, clearAllFavorites } from '../services/favorites';
 import { SEOHead } from './SEOHead';
 import { useEdgeSwipeBack } from '../hooks/useEdgeSwipeBack';
+import { formatStableDisplayPhone, mergeStableUserProfile } from '../utils/profileStability';
 
 // Individual sub-page component modules for each profile page
 import {
@@ -164,6 +165,17 @@ export const ProfileView = ({
     }
   }, [allProducts]);
 
+  const latestProfileRef = useRef<UserProfile | null>(userProfile);
+  const onProfileUpdatedRef = useRef(onProfileUpdated);
+
+  useEffect(() => {
+    latestProfileRef.current = userProfile;
+  }, [userProfile]);
+
+  useEffect(() => {
+    onProfileUpdatedRef.current = onProfileUpdated;
+  }, [onProfileUpdated]);
+
   useEffect(() => {
     fetchProductsFromSupabase().then((prods) => {
       if (prods && prods.length > 0) {
@@ -172,21 +184,19 @@ export const ProfileView = ({
     });
 
     if (userProfile?.id && !isSigningOut) {
-      fetchUserProfileFromSupabase(userProfile.id).then((freshProf) => {
-        if (freshProf && isMountedRef.current && !isSigningOut) {
-          onProfileUpdated({
-            ...userProfile,
-            ...freshProf,
-            id: userProfile.id,
-            name: freshProf.name || userProfile.name,
-            phone: cleanPhoneAutofill(freshProf.phone || userProfile.phone || ''),
-            email: freshProf.email || userProfile.email,
-            dob: freshProf.dob !== undefined ? freshProf.dob : userProfile.dob,
-            photoURL: freshProf.photoURL || userProfile.photoURL,
-            walletBalance: freshProf.walletBalance ?? userProfile.walletBalance,
-            refundBalance: freshProf.refundBalance ?? userProfile.refundBalance,
-            cashbackBalance: freshProf.cashbackBalance ?? userProfile.cashbackBalance,
-          });
+      const targetUserId = userProfile.id;
+      fetchUserProfileFromSupabase(targetUserId).then((freshProf) => {
+        if (!freshProf || !isMountedRef.current || isSigningOut) return;
+        const currentProfile = latestProfileRef.current;
+        if (currentProfile?.id && currentProfile.id !== targetUserId) return;
+        const merged = mergeStableUserProfile(currentProfile, {
+          ...freshProf,
+          id: targetUserId,
+          phone: freshProf.phone ? cleanPhoneAutofill(freshProf.phone) : undefined
+        });
+        // Skip state dispatch entirely when no visible profile field actually changed
+        if (merged !== currentProfile) {
+          onProfileUpdatedRef.current(merged);
         }
       }).catch(() => {});
     }
@@ -335,19 +345,7 @@ export const ProfileView = ({
 
   const displayName = rawName || 'Set Your Name';
   // Deterministic phone formatting: prevents flickering between "+91", "91", and raw 10 digits
-  const displayPhone = useMemo(() => {
-    if (!rawPhone) return '';
-    const cleaned = cleanPhoneAutofill(rawPhone);
-    if (cleaned.length === 10) {
-      return `+91 ${cleaned}`;
-    }
-    const digits = rawPhone.replace(/\D/g, '');
-    if (digits.length >= 10) {
-      return `+91 ${digits.slice(-10)}`;
-    }
-    if (rawPhone.startsWith('+')) return rawPhone;
-    return `+91 ${digits || rawPhone}`;
-  }, [rawPhone]);
+  const displayPhone = useMemo(() => formatStableDisplayPhone(rawPhone), [rawPhone]);
   const displayEmail = rawEmail;
 
   const getInitials = (name?: string, phone?: string, email?: string) => {
@@ -710,8 +708,8 @@ export const ProfileView = ({
               {/* Stack-wise Phone Number and Email */}
               <div className="mt-0.5 space-y-0.5 text-[11px] sm:text-xs text-white/90 font-normal">
                 {displayPhone ? (
-                  <p className="flex items-center gap-1.5">
-                    <span className="font-medium text-white tracking-wide">{displayPhone}</span>
+                  <p className="flex items-center gap-1.5 min-h-[18px]">
+                    <span className="font-medium text-white tracking-wide tabular-nums">{displayPhone}</span>
                     <span
                       title="Verified Phone"
                       className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-blue-500 text-white shadow-2xs shrink-0"
