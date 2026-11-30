@@ -116,7 +116,6 @@ import { useEdgeSwipeBack } from './hooks/useEdgeSwipeBack';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { SplashScreen } from '@capacitor/splash-screen';
-import { StatusBar, Style } from '@capacitor/status-bar';
 import { Browser } from '@capacitor/browser';
 import { initPushNotifications, syncStoredPushTokenToSupabase } from './services/pushNotificationService';
 import { showToast } from './utils/toast';
@@ -141,8 +140,6 @@ export default function App() {
 
     if (isNative) {
       SplashScreen.hide().catch(() => {});
-      StatusBar.setOverlaysWebView({ overlay: true }).catch(() => {});
-      StatusBar.setStyle({ style: Style.Light }).catch(() => {});
     }
 
     return () => {

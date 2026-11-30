@@ -139,7 +139,6 @@ export default defineConfig(({ command }) => {
         '@capacitor/push-notifications',
         '@capacitor/share',
         '@capacitor/splash-screen',
-        '@capacitor/status-bar',
         '@capacitor-firebase/authentication',
       ],
     },

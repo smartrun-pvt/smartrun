@@ -2823,8 +2823,8 @@ async function startServer() {
           if (parsed && parsed.buildId) {
             return {
               success: true,
-              version: parsed.version || process.env.npm_package_version || "1.1.3",
-              versionCode: parsed.versionCode || 14,
+              version: parsed.version || process.env.npm_package_version || "1.1.4",
+              versionCode: parsed.versionCode || 15,
               buildId: parsed.buildId,
               builtAt: parsed.builtAt || SERVER_BOOT_TIME,
               serverStartedAt: SERVER_BOOT_TIME,
@@ -2838,11 +2838,11 @@ async function startServer() {
       console.warn("[Server Version Check Notice]:", err);
     }
 
-    const fallbackBuildId = process.env.BUILD_ID || process.env.VITE_APP_BUILD_ID || `v1.1.3-14-${SERVER_BOOT_TIME}`;
+    const fallbackBuildId = process.env.BUILD_ID || process.env.VITE_APP_BUILD_ID || `v1.1.4-15-${SERVER_BOOT_TIME}`;
     return {
       success: true,
-      version: process.env.npm_package_version || "1.1.3",
-      versionCode: 14,
+      version: process.env.npm_package_version || "1.1.4",
+      versionCode: 15,
       buildId: fallbackBuildId,
       builtAt: SERVER_BOOT_TIME,
       serverStartedAt: SERVER_BOOT_TIME,
