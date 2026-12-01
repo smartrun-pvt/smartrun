@@ -203,8 +203,9 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
   const [error, setError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
 
-  // Terms agreed: Default is true (YES)
-  const [termsAgreed, setTermsAgreed] = useState<boolean>(() => isTermsAgreedSaved());
+  // Terms agreed: Default is unticked (false) so users explicitly opt in
+  const [termsAgreed, setTermsAgreed] = useState<boolean>(false);
+  const [termsPinkBlink, setTermsPinkBlink] = useState<boolean>(false);
 
   const primaryInputRef = useRef<HTMLInputElement>(null);
   const secondInputRef = useRef<HTMLInputElement>(null);
@@ -215,6 +216,9 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
   const hasCompletedPhoneAuthRef = useRef(false);
   const isManualPasskeyActiveRef = useRef(false);
   const slowSendTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const termsBlinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const termsScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const termsConsentRef = useRef<HTMLDivElement>(null);
   const latestVerifyPhoneOtpRef = useRef<(overrideOtp?: string) => Promise<void>>(async () => {});
 
   const clearSlowSendTimer = () => {
@@ -224,9 +228,65 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     }
   };
 
+  const scrollTermsConsentIntoView = () => {
+    if (typeof window === 'undefined') return;
+    const runScroll = () => {
+      const cardEl = loginCardRef.current;
+      if (cardEl && cardEl.scrollHeight > cardEl.clientHeight + 2) {
+        cardEl.scrollTo({ top: cardEl.scrollHeight + 48, behavior: 'smooth' });
+      }
+      if (cardEl && typeof cardEl.scrollIntoView === 'function') {
+        // Scroll the card itself (with scroll-mb-8 margin) so its full bottom border stays clearly visible
+        cardEl.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      } else {
+        const consentEl = termsConsentRef.current;
+        if (consentEl && typeof consentEl.scrollIntoView === 'function') {
+          consentEl.scrollIntoView({ behavior: 'smooth', block: 'end' });
+        }
+      }
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        runScroll();
+        if (termsScrollTimerRef.current) {
+          clearTimeout(termsScrollTimerRef.current);
+        }
+        termsScrollTimerRef.current = setTimeout(() => {
+          runScroll();
+          termsScrollTimerRef.current = null;
+        }, 160);
+      });
+    } else {
+      runScroll();
+    }
+  };
+
+  const triggerTermsPinkBlink = () => {
+    if (termsBlinkTimerRef.current) {
+      clearTimeout(termsBlinkTimerRef.current);
+      termsBlinkTimerRef.current = null;
+    }
+    setTermsPinkBlink(false);
+    requestAnimationFrame(() => {
+      setTermsPinkBlink(true);
+      termsBlinkTimerRef.current = setTimeout(() => {
+        setTermsPinkBlink(false);
+        termsBlinkTimerRef.current = null;
+      }, 1850);
+    });
+  };
+
   useEffect(() => {
     return () => {
       clearSlowSendTimer();
+      if (termsBlinkTimerRef.current) {
+        clearTimeout(termsBlinkTimerRef.current);
+        termsBlinkTimerRef.current = null;
+      }
+      if (termsScrollTimerRef.current) {
+        clearTimeout(termsScrollTimerRef.current);
+        termsScrollTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -763,6 +823,11 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     const next = !termsAgreed;
     setTermsAgreed(next);
     saveTermsAgreed(next);
+    if (next) {
+      triggerTermsPinkBlink();
+    } else {
+      setTermsPinkBlink(false);
+    }
     if (next && error && (error.includes('Terms') || error.includes('Privacy') || error.includes('agree') || error.includes('consent'))) {
       setError(null);
     }
@@ -771,6 +836,8 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
   // --- 1. GOOGLE SIGN IN ---
   const handleGoogleSignIn = async () => {
     if (!termsAgreed) {
+      triggerTermsPinkBlink();
+      scrollTermsConsentIntoView();
       setError('Please agree to the Privacy Policy and Terms of Service of SmartRun to continue.');
       return;
     }
@@ -881,6 +948,8 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
   // --- 1B. PASSKEY SIGN IN (WEB BROWSER + NATIVE ANDROID CREDENTIAL MANAGER) ---
   const handlePasskeySignIn = async () => {
     if (!termsAgreed) {
+      triggerTermsPinkBlink();
+      scrollTermsConsentIntoView();
       setError('Please agree to the Privacy Policy and Terms of Service of SmartRun to continue.');
       return;
     }
@@ -1755,6 +1824,8 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       setContainerHeightPx(null);
       setCardMaxHeightPx(null);
       setCollapseExtras(false);
+      triggerTermsPinkBlink();
+      scrollTermsConsentIntoView();
       setError('Please agree to the Privacy Policy and Terms of Service of SmartRun to continue.');
       return;
     }
@@ -1882,7 +1953,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       data-android-app={isAndroidApp ? 'true' : 'false'}
       data-keyboard-open={isKeyboardOpen ? 'true' : 'false'}
       style={mobileViewportWrapperStyle}
-      className="fixed inset-x-0 top-0 h-[100dvh] sm:static sm:inset-auto sm:h-auto sm:min-h-[100dvh] bg-[#ffcc00] sm:bg-[linear-gradient(135deg,#ffcc00_0%,#ffcc00_50%,#f8fafc_50%,#f8fafc_100%)] flex flex-col items-center justify-end sm:justify-start sm:relative overflow-hidden sm:overflow-x-hidden sm:overflow-y-auto overscroll-none sm:overscroll-contain"
+      className="fixed inset-x-0 top-0 h-[100dvh] sm:static sm:inset-auto sm:h-auto sm:min-h-[100dvh] bg-[#ffcc00] sm:bg-[linear-gradient(135deg,#ffcc00_0%,#ffcc00_50%,#f8fafc_50%,#f8fafc_100%)] flex flex-col items-center justify-end sm:justify-center sm:py-6 xl:py-8 sm:relative overflow-hidden sm:overflow-x-hidden sm:overflow-y-auto overscroll-none sm:overscroll-contain"
     >
       <SEOHead
         title="Sign In / Register | SmartRun Express Electricals"
@@ -1928,7 +1999,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       <div
         ref={loginCardRef}
         style={mobileCardStyle}
-        className={`relative z-10 mt-auto sm:mt-[-20px] w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] flex-none flex flex-col justify-start bg-white rounded-t-[28px] sm:rounded-[28px] mb-0 sm:mb-6 xl:mb-8 border-t sm:border border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] sm:shadow-[0_14px_40px_-12px_rgba(15,23,42,0.14)] px-6 sm:px-7 xl:px-8 max-h-[calc(100dvh-148px)] sm:max-h-none overflow-y-auto sm:overflow-visible space-y-3 sm:space-y-3.5 xl:space-y-4 sm:py-6 xl:py-7 ${
+        className={`relative z-10 mt-auto sm:mt-[-20px] w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] min-h-0 flex-none flex flex-col justify-start bg-white rounded-t-[28px] sm:rounded-[28px] mb-0 sm:mb-0 scroll-mb-6 sm:scroll-mb-8 border-t sm:border border-slate-100/90 shadow-[0_-10px_30px_-14px_rgba(15,23,42,0.12)] sm:shadow-[0_14px_40px_-12px_rgba(15,23,42,0.14)] px-6 sm:px-7 xl:px-8 max-h-[calc(100dvh-108px)] sm:max-h-none overflow-y-auto overscroll-contain scroll-smooth [-webkit-overflow-scrolling:touch] sm:overflow-visible space-y-3 sm:space-y-3.5 xl:space-y-4 sm:py-6 xl:py-7 ${
           isKeyboardOpen
             ? 'pt-3.5 pb-4'
             : 'pt-5 pb-[calc(var(--safe-area-bottom,env(safe-area-inset-bottom,0px))+1.5rem)]'
@@ -1942,7 +2013,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
 
         {/* Onboarding Subtitle */}
         {(authStep === 'onboarding_phone' || authStep === 'onboarding_email') && (
-          <div className="text-center pt-0 pb-0">
+          <div className="text-center pt-0 pb-0 shrink-0">
             {authStep === 'onboarding_phone' && (
               <p className="text-xs text-slate-500 font-medium mt-0.5">
                 Mobile number +91 {onboardingPhone} verified. Fill details to finish.
@@ -1958,14 +2029,14 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
 
         {/* Feedback Messages */}
         {infoMessage && (
-          <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-start gap-2 animate-in fade-in">
+          <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-start gap-2 animate-in fade-in shrink-0">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
             <span className="leading-relaxed">{infoMessage}</span>
           </div>
         )}
 
         {error && (
-          <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold animate-in fade-in leading-relaxed">
+          <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold animate-in fade-in leading-relaxed shrink-0">
             {error}
           </div>
         )}
@@ -1974,7 +2045,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
             VIEW 1: PRIMARY LOGIN FORM (HYBRID MOBILE OTP / EMAIL / PASSWORD)
            ========================================================================= */}
         {authStep === 'primary' && (
-          <div className="space-y-3.5">
+          <div className="space-y-3.5 shrink-0 pb-1">
             <form ref={primaryFormRef} onSubmit={handlePrimarySubmit} className="space-y-4">
               {/* Field 1: Mobile Number or Email */}
               <div>
@@ -2457,12 +2528,12 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                 </div>
 
                 {/* USER CONSENT & PRIVACY AGREEMENT */}
-                <div className="mt-3.5 w-full flex justify-center">
+                <div ref={termsConsentRef} className="mt-3.5 w-full flex justify-center">
               <label
                 htmlFor="terms-agreed-tick"
                 className="inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-[13px] leading-normal text-slate-700 cursor-pointer select-none"
               >
-                {/* Circle Tick Box: smaller circular button, filled with black when ticked */}
+                {/* Circle Tick Box: slightly larger circular button, unticked by default, with pink blink animation */}
                 <button
                   type="button"
                   id="terms-agreed-tick"
@@ -2470,14 +2541,14 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                   aria-checked={termsAgreed}
                   aria-label="I have read and agree to Privacy Policy and Terms of Service of SmartRun"
                   onClick={handleToggleTerms}
-                  className={`w-3 h-3 rounded-full border flex items-center justify-center transition-[transform,background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-90 cursor-pointer shrink-0 select-none ${
+                  className={`w-4 h-4 sm:w-[18px] sm:h-[18px] rounded-full border flex items-center justify-center transition-[transform,background-color,border-color,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-90 cursor-pointer shrink-0 select-none ${
                     termsAgreed
                       ? 'bg-black border-black text-white shadow-2xs'
                       : 'border-slate-500 bg-white hover:border-black'
-                  }`}
+                  } ${termsPinkBlink ? 'animate-terms-pink-blink' : ''}`}
                 >
                   {termsAgreed && (
-                    <Check className="w-2.5 h-2.5 text-white stroke-[3.5]" />
+                    <Check className="w-3 h-3 text-white stroke-[3.5]" />
                   )}
                 </button>
 

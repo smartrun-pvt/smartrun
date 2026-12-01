@@ -625,6 +625,31 @@ button[aria-label^="Previous product image"] {
     inset 0 -2px 3px rgba(15, 23, 42, 0.08);
 }
 
+/* Login Terms Consent Circle Pink Border-Only Blink Animation */
+@keyframes terms-pink-blink {
+  0%, 100% {
+    border-color: #64748b;
+    box-shadow: 0 0 0 0 rgba(236, 72, 153, 0);
+  }
+  25% {
+    border-color: #ec4899;
+    box-shadow: 0 0 0 2.5px rgba(236, 72, 153, 0.75);
+  }
+  50% {
+    border-color: #64748b;
+    box-shadow: 0 0 0 0 rgba(236, 72, 153, 0);
+  }
+  75% {
+    border-color: #ec4899;
+    box-shadow: 0 0 0 2.5px rgba(236, 72, 153, 0.75);
+  }
+}
+
+.animate-terms-pink-blink {
+  animation: terms-pink-blink 0.9s ease-in-out 2;
+}
+
+
 
 
 

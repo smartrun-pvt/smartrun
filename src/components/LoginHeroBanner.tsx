@@ -22,10 +22,10 @@ export const LoginHeroBanner: React.FC<LoginHeroBannerProps> = ({
       onClick={isKeyboardOpen ? onBackdropTap : undefined}
       className={`relative z-0 flex-1 sm:flex-none min-h-[84px] sm:min-h-0 w-full max-w-none sm:max-w-md xl:max-w-[480px] 2xl:max-w-[500px] ${
         isKeyboardOpen ? 'pointer-events-auto' : 'pointer-events-none'
-      } select-none overflow-hidden bg-[#ffcc00] sm:rounded-b-3xl flex items-center justify-center opacity-100 sm:h-[clamp(215px,calc(100dvh-330px),440px)] xl:h-[clamp(260px,calc(100dvh-360px),515px)] 2xl:h-[clamp(320px,calc(100dvh-390px),640px)]`}
+      } select-none overflow-hidden bg-[#ffcc00] sm:rounded-t-[28px] flex items-center justify-center opacity-100 sm:h-[clamp(170px,26dvh,230px)] xl:h-[clamp(190px,27dvh,250px)] 2xl:h-[clamp(210px,28dvh,270px)]`}
     >
       <div
-        className={`w-full flex items-center justify-center transition-[padding,transform] duration-200 ease-out sm:px-4 sm:pt-20 sm:pb-4 xl:pt-28 xl:pb-6 2xl:pt-36 2xl:pb-6 ${
+        className={`w-full flex items-center justify-center transition-[padding,transform] duration-200 ease-out sm:px-4 sm:pt-0 sm:pb-5 xl:pt-0 xl:pb-5 2xl:pt-0 2xl:pb-5 ${
           isKeyboardOpen
             ? 'px-14 pt-[max(var(--safe-area-top,env(safe-area-inset-top,0px)),28px)] pb-1 scale-[0.82] origin-center sm:scale-100'
             : 'px-4 pt-[max(var(--safe-area-top,env(safe-area-inset-top,0px)),24px)] pb-2'
