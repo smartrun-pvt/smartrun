@@ -1,11 +1,13 @@
 import React, { useState, useRef, useMemo, useEffect, useDeferredValue } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { Zap, User, ChevronDown, Home, Briefcase, Building2, MapPin, Wrench, Search, X, SlidersHorizontal, ArrowUpDown, ArrowRight, ArrowLeft, Check, Navigation, Loader2 } from 'lucide-react';
+import { Zap, User, Menu, ChevronDown, Home, Briefcase, Building2, MapPin, Wrench, Search, X, SlidersHorizontal, ArrowUpDown, ArrowRight, ArrowLeft, Check, Navigation, Loader2 } from 'lucide-react';
 import { KolkataArea, SavedAddress, UserProfile, Product } from '../types';
 import { detectQueryCategory, searchAllProducts } from '../utils/searchHelper';
 import { isConstructionProduct } from '../utils/categoryHelper';
 import { hapticLight, hapticSelection } from '../utils/haptics';
 import { prefetchRouteChunk } from '../utils/routePrefetch';
+import { shouldShowGuestMenuButton } from '../utils/guestMenuPolicy';
+import { GuestSideMenuDrawer } from './GuestSideMenuDrawer';
 
 interface HeaderProps {
   currentArea: KolkataArea;
@@ -82,6 +84,7 @@ export const Header = React.memo(({
   const [imgError, setImgError] = useState(false);
   const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
+  const [isGuestMenuOpen, setIsGuestMenuOpen] = useState(false);
   const searchDropdownRef = useRef<HTMLFormElement>(null);
   const navigate = useNavigate();
   const location = useLocation();
@@ -290,6 +293,17 @@ export const Header = React.memo(({
     effectivePhoto
   );
 
+  // Close guest side menu automatically if user signs in or navigates to another route
+  useEffect(() => {
+    if (isLoggedIn && isGuestMenuOpen) {
+      setIsGuestMenuOpen(false);
+    }
+  }, [isLoggedIn, isGuestMenuOpen]);
+
+  useEffect(() => {
+    setIsGuestMenuOpen(false);
+  }, [location.pathname]);
+
   const getInitials = (name?: string, phone?: string | null, email?: string) => {
     if (name && name !== 'Kolkata Customer' && name !== 'Customer' && name.trim()) {
       const parts = name.trim().split(' ');
@@ -411,6 +425,27 @@ export const Header = React.memo(({
                     <User className="w-5 h-5 text-slate-600" />
                   )}
                 </button>
+
+                {/* Guest Menu (3 Horizontal Lines) — Shown ONLY when user is NOT logged in */}
+                {shouldShowGuestMenuButton(isLoggedIn) && (
+                  <button
+                    id="guest-menu-hamburger-btn"
+                    type="button"
+                    onPointerDown={() => { void prefetchRouteChunk('login'); }}
+                    onMouseEnter={() => { void prefetchRouteChunk('login'); }}
+                    onClick={() => {
+                      hapticLight();
+                      setIsGuestMenuOpen((prev) => !prev);
+                    }}
+                    className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center text-slate-700 hover:text-black transition-[transform,color] active:scale-95 cursor-pointer"
+                    title="Help, Policies & Menu"
+                    aria-label="Open Help, Policies and Menu"
+                    aria-expanded={isGuestMenuOpen}
+                    aria-controls="guest-side-menu-drawer"
+                  >
+                    <Menu className="w-6 h-6 text-slate-800" />
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -640,6 +675,14 @@ export const Header = React.memo(({
           ) : null}
         </div>
       </div>
+
+      {/* Right-Side Guest Menu Drawer (portaled to document.body, logged-out only) */}
+      <GuestSideMenuDrawer
+        isOpen={isGuestMenuOpen && shouldShowGuestMenuButton(isLoggedIn)}
+        onClose={() => setIsGuestMenuOpen(false)}
+        onNavigate={(path) => navigate(path)}
+        onSignIn={() => navigate('/login')}
+      />
     </header>
   );
 });

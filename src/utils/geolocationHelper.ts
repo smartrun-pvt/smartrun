@@ -33,7 +33,7 @@ export interface StartupLocationDecisionInput {
 }
 
 const LOCATION_PROMPT_SUPPRESSED_ROUTE_REGEX =
-  /^\/(login|auth|reset-password|personal-info|about|about-us|app|download|delivery-areas|service-areas|contact|contact-us|support|faq|faqs|shipping|shipping-policy|shipping-and-return-policy|return|return-policy|returns|refund|refund-policy|refunds|privacy|privacy-policy|terms|terms-of-service|sitemap|how-to-use|guide|delete|account-deletion|admin)\b/i;
+  /^\/(login|auth|reset-password|personal-info|menu|about|about-us|app|download|delivery-areas|service-areas|contact|contact-us|support|faq|faqs|shipping|shipping-policy|shipping-and-return-policy|return|return-policy|returns|refund|refund-policy|refunds|privacy|privacy-policy|terms|terms-of-service|sitemap|how-to-use|guide|delete|account-deletion|admin)\b/i;
 
 /**
  * Returns true on auth, legal, or standalone info routes where the startup

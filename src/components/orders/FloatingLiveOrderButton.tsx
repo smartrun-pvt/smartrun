@@ -11,6 +11,7 @@ export const isProfileOrSubpage = (pathname: string): boolean => {
   const p = pathname.toLowerCase();
   return (
     p.startsWith('/profile') ||
+    p.startsWith('/menu') ||
     p.startsWith('/orders') ||
     p.startsWith('/live-order') ||
     p.startsWith('/track-order') ||

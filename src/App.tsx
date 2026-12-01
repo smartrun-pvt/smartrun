@@ -19,9 +19,11 @@ import { FloatingLiveOrderButton, isProfileOrSubpage } from './components/orders
 import { SEOHead } from './components/SEOHead';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { registerRoutePrefetchers, scheduleIdlePrefetch } from './utils/routePrefetch';
+import { shouldRedirectGuestMenuToProfile } from './utils/guestMenuPolicy';
 
 const loadLoginPage = () => import('./components/LoginPage').then((m) => ({ default: m.LoginPage }));
 const loadProfileView = () => import('./components/ProfileView').then((m) => ({ default: m.ProfileView }));
+const loadGuestMenuView = () => import('./components/GuestMenuView').then((m) => ({ default: m.GuestMenuView }));
 const loadCartView = () => import('./components/CartView').then((m) => ({ default: m.CartView }));
 const loadOrderHistoryView = () => import('./components/OrderHistoryView').then((m) => ({ default: m.OrderHistoryView }));
 const loadElectricalListingPage = () => import('./components/electrical/ElectricalListingPage').then((m) => ({ default: m.ElectricalListingPage }));
@@ -35,6 +37,7 @@ registerRoutePrefetchers({
   technicians: loadTechniciansPage,
   cart: loadCartView,
   profile: loadProfileView,
+  menu: loadGuestMenuView,
   product: loadProductDetailPage,
   orders: loadOrderHistoryView,
   login: loadLoginPage
@@ -44,6 +47,7 @@ const LocationModal = lazyWithRetry(() => import('./components/LocationModal').t
 const LoginPage = lazyWithRetry(loadLoginPage);
 const PersonalInfoPage = lazyWithRetry(() => import('./components/PersonalInfoPage').then((m) => ({ default: m.PersonalInfoPage })));
 const ProfileView = lazyWithRetry(loadProfileView);
+const GuestMenuView = lazyWithRetry(loadGuestMenuView);
 const ProductDetailModal = lazyWithRetry(() => import('./components/ProductDetailModal').then((m) => ({ default: m.ProductDetailModal })));
 const CartView = lazyWithRetry(loadCartView);
 const MapsGroundingAssistant = lazyWithRetry(() => import('./components/MapsGroundingAssistant').then((m) => ({ default: m.MapsGroundingAssistant })));
@@ -1393,6 +1397,16 @@ export default function App() {
       return;
     }
 
+    // 7b. Guest Menu: Return to main guest menu if on subpage, else return to Storefront
+    if (currentPath === '/menu') {
+      if (location.search && (location.search.includes('sub=') || location.search.includes('page='))) {
+        navigate('/menu', { replace: false });
+        return;
+      }
+      navigate('/');
+      return;
+    }
+
     // 8. Technicians Detail Page: Return to Technicians list
     if (currentPath.startsWith('/technicians/') && currentPath !== '/technicians') {
       if (typeof window !== 'undefined' && window.history.state && window.history.state.idx > 0) {
@@ -1960,8 +1974,9 @@ export default function App() {
       {/* Dynamic SEO Meta & Structured Data Manager */}
       <SEOHead />
       
-      {/* Top Header - Hidden when viewing profile, live-order, cart, delete account, login, auth, sitemap, or reset-password */}
+      {/* Top Header - Hidden when viewing profile, guest menu, live-order, cart, delete account, login, auth, sitemap, or reset-password */}
       {location.pathname !== '/profile' &&
+        location.pathname !== '/menu' &&
         location.pathname !== '/login' &&
         location.pathname !== '/auth' &&
         location.pathname !== '/reset-password' &&
@@ -2176,6 +2191,21 @@ export default function App() {
                 />
               ) : (
                 <Navigate to="/login?redirect=/profile" replace />
+              )
+            }
+          />
+
+          {/* GUEST MENU VIEW (Logged-out only; authenticated users redirect cleanly to /profile) */}
+          <Route
+            path="/menu"
+            element={
+              shouldRedirectGuestMenuToProfile(isAuthenticated) ? (
+                <Navigate to="/profile" replace />
+              ) : (
+                <GuestMenuView
+                  onBack={() => navigateBackSafely(navigate, '/')}
+                  onSignIn={() => navigate('/login')}
+                />
               )
             }
           />
