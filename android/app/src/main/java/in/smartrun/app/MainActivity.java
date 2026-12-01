@@ -254,7 +254,11 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void startListening() {
-            runOnUiThread(MainActivity.this::startSmsUserConsentListener);
+            // Permanently disabled for Firebase Phone Auth: calling SmsRetriever.startSmsUserConsent(null)
+            // broadcasts SMS_RETRIEVED_ACTION with EXTRA_SMS_MESSAGE=null, which crashes Firebase Auth's
+            // internal SmsBroadcastReceiver in java.util.regex.Matcher.reset(null) on the Main Thread.
+            // Firebase Phone Auth already handles native Play Services SMS auto-retrieval internally.
+            runOnUiThread(MainActivity.this::unregisterSmsConsentReceiver);
         }
 
         @JavascriptInterface
@@ -267,7 +271,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean isSupported() {
-            return true;
+            return false;
         }
 
         @JavascriptInterface
@@ -871,28 +875,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void startSmsUserConsentListener() {
-        if (isFinishing() || isDestroyed()) {
-            return;
-        }
+        // Guardrail (BUG-ANDROID-040): Never invoke SmsRetriever.getClient(this).startSmsUserConsent(null)
+        // or register SMS_RETRIEVED_ACTION while Firebase Phone Auth is used, because Play Services delivers
+        // EXTRA_CONSENT_INTENT with EXTRA_SMS_MESSAGE=null to Firebase Auth's internal SmsBroadcastReceiver,
+        // causing an uncaught NullPointerException in java.util.regex.Matcher.reset(null).
         pendingSmsOtpMessage = null;
         unregisterSmsConsentReceiver();
-        try {
-            IntentFilter intentFilter = new IntentFilter(SmsRetriever.SMS_RETRIEVED_ACTION);
-            ContextCompat.registerReceiver(
-                this,
-                smsConsentReceiver,
-                intentFilter,
-                SmsRetriever.SEND_PERMISSION,
-                null,
-                ContextCompat.RECEIVER_EXPORTED
-            );
-            isSmsConsentReceiverRegistered = true;
-            // Passing null listens for the next one-time OTP SMS from any sender (Firebase, Fast2SMS, etc.)
-            // and opens Google Play Services' native one-tap consent bottom sheet (no READ_SMS permission).
-            SmsRetriever.getClient(this).startSmsUserConsent(null);
-        } catch (Throwable ignored) {
-            unregisterSmsConsentReceiver();
-        }
     }
 
     private void unregisterSmsConsentReceiver() {

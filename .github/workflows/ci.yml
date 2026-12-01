@@ -1,0 +1,107 @@
+name: CI & Automated Web/Container Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pre-build-checks:
+    name: Automated Pre-Build Checks (Guardrails, TypeScript, Tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies (lockfile-resilient)
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts
+          else
+            npm install --no-audit --no-fund --ignore-scripts
+          fi
+
+      - name: Run repository security & release guardrails
+        run: node scripts/ci-guardrails.mjs
+
+      - name: TypeScript typecheck (lint)
+        run: npm run lint
+
+      - name: Run full automated test suite (Vitest + Node tests)
+        run: npm test
+
+  build-web-and-container:
+    name: Build Web Bundle, Smoke-Test Server & Verify Docker Image
+    needs: pre-build-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts
+          else
+            npm install --no-audit --no-fund --ignore-scripts
+          fi
+
+      - name: Build Vite frontend & Express production server
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+          VITE_GOOGLE_MAPS_API_KEY: ${{ vars.VITE_GOOGLE_MAPS_API_KEY }}
+          VITE_RAZORPAY_KEY_ID: ${{ vars.VITE_RAZORPAY_KEY_ID }}
+        run: npm run build
+
+      - name: Verify production artifacts exist
+        run: |
+          test -s dist/index.html
+          test -s dist/server.cjs
+          ls -lh dist/index.html dist/server.cjs
+
+      - name: Smoke-test production server (/healthz)
+        run: |
+          PORT=8089 NODE_ENV=production node dist/server.cjs > /tmp/smartrun-smoke.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8089/healthz > /dev/null 2>&1; then
+              echo "Health check passed:"
+              curl -fsS http://127.0.0.1:8089/healthz
+              echo ""
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Server failed to pass /healthz within 20s:"
+          cat /tmp/smartrun-smoke.log || true
+          exit 1
+
+      - name: Verify Cloud Run Docker image builds cleanly
+        run: docker build --target runner -t smartrun-cloudrun:ci .

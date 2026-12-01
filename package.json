@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "1.1.5",
+  "version": "1.1.6",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -11,9 +11,10 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "vitest run && node --import tsx --test src/utils/*.node.test.ts",
+    "ci:check": "node scripts/ci-guardrails.mjs && npm run lint && npm test",
     "patch:android": "node scripts/patch-capacitor-android.mjs",
-    "cap:sync": "node scripts/patch-capacitor-android.mjs && cap sync && rm -f android/app/src/main/assets/public/server.cjs android/app/src/main/assets/public/server.cjs.map",
-    "cap:build": "vite build && node scripts/patch-capacitor-android.mjs && cap sync && rm -f android/app/src/main/assets/public/server.cjs android/app/src/main/assets/public/server.cjs.map",
+    "cap:sync": "node scripts/patch-capacitor-android.mjs && cap sync && rm -rf android/app/src/main/assets/public/server.cjs android/app/src/main/assets/public/server.cjs.map android/app/src/main/assets/public/assets/aistudio ios/App/App/public/assets/aistudio",
+    "cap:build": "vite build && node scripts/patch-capacitor-android.mjs && cap sync && rm -rf android/app/src/main/assets/public/server.cjs android/app/src/main/assets/public/server.cjs.map android/app/src/main/assets/public/assets/aistudio ios/App/App/public/assets/aistudio",
     "android:open": "cap open android",
     "ios:open": "cap open ios"
   },

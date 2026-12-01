@@ -168,6 +168,14 @@
   2. `resolveAuthenticatedPasskeyActor` derives `allowedUserIds`, `verifiedEmails`, and `verifiedPhones` strictly from verified Bearer tokens, signed server session cookies, and server-side profile records (never from untrusted query/body params), and `filterPasskeysForOwner` + route ownership checks reject cross-account rename/delete attempts with `403`.
   3. `mergeAuthoritativePasskeySources` and `updatedAt` timestamp comparison make cloud stores authoritative over stale JWT claims and container disk caches, while `DELETE /api/auth/passkey/:id` purges the credential across Supabase `user_passkeys`, Firestore, Supabase Auth metadata, and local cache.
 
+## Threat 25: Android `SMS_RETRIEVED_ACTION` Broadcast Collision & Main-Thread Login Crash DoS
+- **Attack Vector**: Calling `SmsRetriever.getClient(this).startSmsUserConsent(null)` concurrently with Firebase Phone Auth (`PhoneAuthProvider.verifyPhoneNumber`) causes Google Play Services to deliver `com.google.android.gms.auth.api.phone.SMS_RETRIEVED` with `Status=SUCCESS` and `EXTRA_SMS_MESSAGE=null` into Firebase Auth's internal `SmsBroadcastReceiver`, triggering an uncaught `NullPointerException` in `java.util.regex.Matcher.reset(null)` on the Android main thread that terminates the app immediately upon SMS arrival. Additionally, uploaded diagnostic media inside `public/assets/aistudio/` could leak sensitive customer/device data if left in the workspace or synced into `dist/` / Android assets.
+- **Defense**:
+  1. Disabled `SmsRetriever.startSmsUserConsent(null)` and `SMS_RETRIEVED_ACTION` receiver registration in `MainActivity.java` (`SmartRunOtpBridge.isSupported()` returns `false`, `startListening()` only unregisters) so even stale WebView bundles cannot trigger the broadcast collision.
+  2. Hardened `shouldArmNativeSmsConsent(...)` in `src/utils/firebaseAuthDomain.ts` to strictly return `false` for Firebase Phone Auth (`provider !== 'custom_sms'`), relying exclusively on Firebase's native Play Services SMS Auto-Retrieval (`phoneVerificationCompleted`) and OS `one-time-code` autofill.
+  3. Purged all uploaded diagnostic video files from `public/assets/aistudio/` before `vite build` and `cap sync` so zero personal media ever enters `dist/` or `android/app/src/main/assets/public/`.
+
+
 
 
 

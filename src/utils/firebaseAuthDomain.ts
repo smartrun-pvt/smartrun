@@ -225,9 +225,13 @@ export function normalizeNativeFirebaseAuthError(err: unknown): { code: string; 
 
 /**
  * Determines whether the native Android Google Play Services SMS User Consent
- * listener should be armed. It must ONLY run after Firebase has finished any
- * verification/captcha step and dispatched the SMS (`otpSent && showSecondField`),
- * preventing background Activity launches while a verification screen is active.
+ * listener should be armed.
+ *
+ * CRITICAL (BUG-ANDROID-040): Must NEVER be armed for Firebase Phone Auth (`provider !== 'custom_sms'`),
+ * because `SmsRetriever.startSmsUserConsent(null)` shares the `SMS_RETRIEVED_ACTION` broadcast with
+ * Firebase Auth's internal `SmsBroadcastReceiver` and sends `EXTRA_SMS_MESSAGE = null`, crashing
+ * Firebase Auth inside `java.util.regex.Matcher.reset(null)` on the Android main thread.
+ * Firebase Phone Auth handles native SMS auto-retrieval internally via `phoneVerificationCompleted`.
  */
 export function shouldArmNativeSmsConsent(params: {
   authStep: string;
@@ -235,7 +239,11 @@ export function shouldArmNativeSmsConsent(params: {
   otpSent: boolean;
   showSecondField: boolean;
   otpAttemptId: number;
+  provider?: 'firebase' | 'custom_sms';
 }): boolean {
+  if ((params.provider ?? 'firebase') === 'firebase') {
+    return false;
+  }
   return (
     params.authStep === 'primary' &&
     params.isPhone &&

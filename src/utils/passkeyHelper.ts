@@ -286,12 +286,12 @@ export function formatPasskeyError(
     return { message: null, isCancelled: true };
   }
 
-  // Explicit network / server timeout (distinct from user cancelling biometric prompt)
+  // Explicit network / server timeout (distinct from WebAuthn NotAllowedError "...either timed out or was not allowed")
   if (
     code === 'NETWORK_TIMEOUT' ||
     lowerName === 'timeouterror' ||
-    lowerMsg.includes('timed out') ||
-    lowerMsg.includes('timeout')
+    (!matchesDom('notallowederror', 'not_allowed_error') &&
+      (lowerMsg.includes('timed out') || lowerMsg.includes('timeout')))
   ) {
     return {
       message: isNativeApp

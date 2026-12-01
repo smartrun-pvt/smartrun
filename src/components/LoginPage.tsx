@@ -426,7 +426,9 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     otpAttemptId > 0 &&
     (isWaitingOtp || (otpSent && showSecondField));
 
-  // Native Android Google Play Services SMS User Consent (only arm AFTER OTP is sent & any verification overlay has returned to MainActivity)
+  // Native Android Google Play Services SMS User Consent is strictly disabled for Firebase Phone Auth
+  // (Firebase handles SMS auto-retrieval natively via phoneVerificationCompleted; calling startSmsUserConsent
+  // concurrently triggers a NullPointerException in Firebase Auth's SmsBroadcastReceiver / Matcher.reset).
   const isListeningForNativeSmsConsent =
     isCapacitorNative &&
     shouldArmNativeSmsConsent({
@@ -434,7 +436,8 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
       isPhone: isPhoneInput(identifier),
       otpSent,
       showSecondField,
-      otpAttemptId
+      otpAttemptId,
+      provider: 'firebase'
     });
 
   const autoVerifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);

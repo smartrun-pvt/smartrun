@@ -6,8 +6,8 @@ import { fileURLToPath } from 'url';
 import {defineConfig} from 'vite';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const APP_VERSION = process.env.npm_package_version || '1.1.5';
-const APP_VERSION_CODE = 16;
+const APP_VERSION = process.env.npm_package_version || '1.1.6';
+const APP_VERSION_CODE = 17;
 
 export default defineConfig(({ command }) => {
   const isBuild = command === 'build';

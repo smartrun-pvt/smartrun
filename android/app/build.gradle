@@ -9,8 +9,8 @@ android {
         applicationId "in.smartrun.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 16
-        versionName "1.1.5"
+        versionCode 17
+        versionName "1.1.6"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // Only bundle English resources (removes 80+ unused AndroidX/Google Play services locale string bloat)
         resourceConfigurations += ['en']
@@ -18,7 +18,7 @@ android {
     androidResources {
         // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
         // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
-        ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!*server.cjs*:!*.map'
+        ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!*server.cjs*:!*.map:!aistudio'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -36,6 +36,10 @@ android {
         }
     }
     packaging {
+        jniLibs {
+            // Uncompressed, page-aligned native libraries for Android 15/16 (16 KB page-size & AAB best practice)
+            useLegacyPackaging = false
+        }
         resources {
             excludes += [
                 'META-INF/DEPENDENCIES',
@@ -76,7 +80,13 @@ android {
                 mappingFileUploadEnabled true
             }
             ndk {
-                debugSymbolLevel 'FULL'
+                // SYMBOL_TABLE embeds compact ELF symbol tables (*.so.sym) into
+                // BUNDLE-METADATA/com.android.tools.build.debugsymbols/ inside the .aab and outputs
+                // app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip.
+                // Ideal for Capacitor apps whose only .so binaries come from prebuilt AndroidX/Firebase
+                // dependencies (which ship without DWARF .debug_* sections).
+                // Requires "NDK (Side by side)" installed in Android Studio SDK Tools.
+                debugSymbolLevel 'SYMBOL_TABLE'
             }
         }
     }
@@ -135,4 +145,135 @@ dependencies {
 }
 
 apply from: 'capacitor.build.gradle'
+
+// Post-bundle verification for Google Play Console native debug symbols.
+// Confirms AGP embedded BUNDLE-METADATA/com.android.tools.build.debugsymbols/ into the .aab
+// (which requires Android Studio's "NDK (Side by side)" SDK Tool). If NDK is missing or AGP
+// skipped extraction, generates a Play-Console-compliant fallback zip at
+// android/app/build/outputs/bundle/release/native-debug-symbols-manual-upload.zip without
+// touching or invalidating the signed .aab archive.
+tasks.register('verifyPlayNativeDebugSymbols') {
+    def buildDirProvider = layout.buildDirectory
+    doLast {
+        try {
+            def buildRoot = buildDirProvider.get().asFile
+            def agpSymbolsZip = new File(buildRoot, 'outputs/native-debug-symbols/release/native-debug-symbols.zip')
+            def agpSymbolEntries = []
+
+            if (agpSymbolsZip.exists() && agpSymbolsZip.length() > 0L) {
+                def zf = new java.util.zip.ZipFile(agpSymbolsZip)
+                try {
+                    def entries = zf.entries()
+                    while (entries.hasMoreElements()) {
+                        def entry = entries.nextElement()
+                        if (!entry.isDirectory() && (entry.name.endsWith('.so.sym') || entry.name.endsWith('.so.dbg') || entry.name.endsWith('.so'))) {
+                            agpSymbolEntries.add(entry.name)
+                        }
+                    }
+                } finally {
+                    zf.close()
+                }
+            }
+
+            def aabCandidates = [
+                new File(buildRoot, 'outputs/bundle/release/app-release.aab'),
+                new File(buildRoot, 'intermediates/intermediary_bundle/release/packageReleaseBundle/app-release.aab')
+            ]
+            def embeddedAabSymbols = []
+            for (def aabFile : aabCandidates) {
+                if (aabFile.exists() && aabFile.length() > 0L) {
+                    def aabZip = new java.util.zip.ZipFile(aabFile)
+                    try {
+                        def entries = aabZip.entries()
+                        while (entries.hasMoreElements()) {
+                            def entry = entries.nextElement()
+                            if (!entry.isDirectory() && entry.name.startsWith('BUNDLE-METADATA/com.android.tools.build.debugsymbols/')) {
+                                embeddedAabSymbols.add(entry.name)
+                            }
+                        }
+                    } finally {
+                        aabZip.close()
+                    }
+                    if (!embeddedAabSymbols.isEmpty()) break
+                }
+            }
+
+            if (!embeddedAabSymbols.isEmpty() || !agpSymbolEntries.isEmpty()) {
+                def count = !embeddedAabSymbols.isEmpty() ? embeddedAabSymbols.size() : agpSymbolEntries.size()
+                logger.lifecycle("[SmartRun Play Symbols] OK: ${count} native debug symbol file(s) packaged automatically for Google Play Console.")
+                if (agpSymbolsZip.exists()) {
+                    logger.lifecycle("[SmartRun Play Symbols] Symbol archive: ${agpSymbolsZip.absolutePath}")
+                }
+                return
+            }
+
+            // AGP produced 0 native debug symbols (most commonly because NDK Side-by-Side is not installed in Android Studio SDK Tools).
+            def mergedLibCandidates = [
+                new File(buildRoot, 'intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib'),
+                new File(buildRoot, 'intermediates/merged_native_libs/release/out/lib')
+            ]
+            def mergedLibDir = mergedLibCandidates.find { it.exists() && it.isDirectory() }
+            def foundSoFiles = []
+            if (mergedLibDir != null) {
+                mergedLibDir.eachDir { abiDir ->
+                    if (abiDir.name.startsWith('.') || abiDir.name == '__MACOSX') return
+                    abiDir.eachFile { f ->
+                        if (f.isFile() && f.name.endsWith('.so')) {
+                            foundSoFiles.add([abi: abiDir.name, file: f])
+                        }
+                    }
+                }
+            }
+
+            if (foundSoFiles.isEmpty()) {
+                logger.lifecycle('[SmartRun Play Symbols] OK: No native .so libraries detected in release bundle.')
+                return
+            }
+
+            def fallbackZip = new File(buildRoot, 'outputs/bundle/release/native-debug-symbols-manual-upload.zip')
+            fallbackZip.parentFile.mkdirs()
+            def zos = new java.util.zip.ZipOutputStream(new java.io.FileOutputStream(fallbackZip))
+            try {
+                foundSoFiles.each { item ->
+                    // Always use POSIX forward slashes so Play Console accepts archives built on Windows
+                    def entryName = "${item.abi}/${item.file.name}"
+                    zos.putNextEntry(new java.util.zip.ZipEntry(entryName))
+                    def fis = new java.io.FileInputStream(item.file)
+                    try {
+                        byte[] buf = new byte[8192]
+                        int len
+                        while ((len = fis.read(buf)) > 0) {
+                            zos.write(buf, 0, len)
+                        }
+                    } finally {
+                        fis.close()
+                    }
+                    zos.closeEntry()
+                }
+            } finally {
+                zos.close()
+            }
+
+            def uniqueLibs = foundSoFiles.collect { it.file.name }.unique().join(', ')
+            logger.warn('================================================================================')
+            logger.warn("[SmartRun Play Symbols] WARNING: Release bundle contains native libs (${uniqueLibs}),")
+            logger.warn('but AGP did not embed BUNDLE-METADATA/com.android.tools.build.debugsymbols/.')
+            logger.warn('PERMANENT 1-TIME FIX (Automatic):')
+            logger.warn('  1. Open Android Studio -> Settings -> Languages & Frameworks -> Android SDK -> SDK Tools')
+            logger.warn('  2. Check "NDK (Side by side)" -> Apply / Install')
+            logger.warn('  3. Run Build -> Clean Project -> Generate Signed App Bundle (.aab)')
+            logger.warn('MANUAL FALLBACK SYMBOL ZIP GENERATED:')
+            logger.warn("  ${fallbackZip.absolutePath}")
+            logger.warn('  Upload in Play Console -> App bundle explorer -> Downloads -> Native debug symbols')
+            logger.warn('================================================================================')
+        } catch (Throwable err) {
+            logger.warn("[SmartRun Play Symbols] Verification skipped safely: ${err.message}")
+        }
+    }
+}
+
+tasks.matching { it.name == 'bundleRelease' || it.name == 'signReleaseBundle' }.configureEach {
+    finalizedBy(tasks.named('verifyPlayNativeDebugSymbols'))
+}
+
 

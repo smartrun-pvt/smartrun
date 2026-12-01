@@ -185,13 +185,14 @@ describe('firebaseAuthDomain helpers', () => {
     ).toBe('auth/too-many-requests');
   });
 
-  it('arms native SMS User Consent ONLY after OTP is sent and OTP input is shown', () => {
+  it('never arms native SMS User Consent for Firebase Phone Auth (prevents SmsBroadcastReceiver Matcher.reset NPE) and only arms custom_sms after OTP is sent', () => {
+    // Default provider ('firebase') and explicit 'firebase' must NEVER arm startSmsUserConsent
     expect(
       shouldArmNativeSmsConsent({
         authStep: 'primary',
         isPhone: true,
-        otpSent: false,
-        showSecondField: false,
+        otpSent: true,
+        showSecondField: true,
         otpAttemptId: 1,
       })
     ).toBe(false);
@@ -203,6 +204,30 @@ describe('firebaseAuthDomain helpers', () => {
         otpSent: true,
         showSecondField: true,
         otpAttemptId: 1,
+        provider: 'firebase',
+      })
+    ).toBe(false);
+
+    // Non-Firebase custom SMS gateway only arms after OTP is sent and input is visible
+    expect(
+      shouldArmNativeSmsConsent({
+        authStep: 'primary',
+        isPhone: true,
+        otpSent: false,
+        showSecondField: false,
+        otpAttemptId: 1,
+        provider: 'custom_sms',
+      })
+    ).toBe(false);
+
+    expect(
+      shouldArmNativeSmsConsent({
+        authStep: 'primary',
+        isPhone: true,
+        otpSent: true,
+        showSecondField: true,
+        otpAttemptId: 1,
+        provider: 'custom_sms',
       })
     ).toBe(true);
 
@@ -213,8 +238,10 @@ describe('firebaseAuthDomain helpers', () => {
         otpSent: true,
         showSecondField: true,
         otpAttemptId: 1,
+        provider: 'custom_sms',
       })
     ).toBe(false);
+
     expect(
       shouldArmNativeSmsConsent({
         authStep: 'primary',
@@ -222,6 +249,7 @@ describe('firebaseAuthDomain helpers', () => {
         otpSent: true,
         showSecondField: true,
         otpAttemptId: 1,
+        provider: 'custom_sms',
       })
     ).toBe(false);
   });

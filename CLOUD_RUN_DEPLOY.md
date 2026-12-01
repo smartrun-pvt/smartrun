@@ -37,4 +37,17 @@ GEMINI_API_KEY=...
 - **Post-Deploy Cloudflare Step**: After deploying a new Cloud Run revision, purge Cloudflare cache once (specifically `/sw.js` if upgrading from an older revision that allowed `max-age=14400`).
 - **Canonical Domain Redirect (Recommended in Cloudflare)**: Configure a Cloudflare Redirect Rule (`301`) from `https://smartrun.in/*` -> `https://www.smartrun.in/$1` so browsers do not split Service Workers, CacheStorage, or login state across apex vs `www`.
 
+## Automated CI & Build Pipelines (GitHub Actions)
+- **`.github/workflows/ci.yml`** (runs on every `push` / `pull_request` to `main`/`master` and manual dispatch):
+  1. `pre-build-checks`: runs `scripts/ci-guardrails.mjs` (security, version consistency, hygiene, Android release flags), `npm run lint` (`tsc --noEmit`), and `npm test` (Vitest + Node test suites).
+  2. `build-web-and-container` (`needs: pre-build-checks`): builds Vite + `dist/server.cjs`, smoke-tests `GET /healthz` on the compiled server, and validates `docker build --target runner`.
+- **`.github/workflows/android-build.yml`** (runs on `v*` release tags or manual `workflow_dispatch`):
+  1. `pre-build-checks`: gates every Android build on `npm run ci:check`.
+  2. `build-android` (`needs: pre-build-checks`): sets up Node 22, Java 21, Android API 36, and **NDK Side-by-Side** (`ndk;27.2.12479018`), runs `npm run cap:build`, builds signed `.aab`/`.apk` with embedded Play Console debug symbols, uploads `.aab`, `native-debug-symbols.zip`, and R8 `mapping.txt` artifacts, and deletes temporary credentials in an `if: always()` step.
+- **GitHub Repository Secrets (Settings → Secrets and variables → Actions)**:
+  - `ANDROID_GOOGLE_SERVICES_JSON_BASE64`: Base64-encoded `android/app/google-services.json` (required for Android CI builds).
+  - `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`: Optional release signing secrets (when omitted, builds unsigned release artifacts safely).
+  - Optional public build **Variables** (`vars.*`): `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_GOOGLE_MAPS_API_KEY`, `VITE_RAZORPAY_KEY_ID`.
+
+
 

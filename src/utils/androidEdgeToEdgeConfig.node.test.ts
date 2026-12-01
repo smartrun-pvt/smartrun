@@ -82,7 +82,7 @@ test('Deprecated @capacitor/status-bar plugin is completely removed from Android
   });
 });
 
-test('App version is set consistently to 16 (1.1.5), targets API 36, and passes Play Store release checks', () => {
+test('App version is set consistently to 17 (1.1.6), targets API 36, and passes Play Store release checks', () => {
   const buildGradle = readText('android/app/build.gradle');
   const variablesGradle = readText('android/variables.gradle');
   const manifest = readText('android/app/src/main/AndroidManifest.xml');
@@ -95,11 +95,13 @@ test('App version is set consistently to 16 (1.1.5), targets API 36, and passes 
 
   assert.match(buildGradle, /applicationId\s+"in\.smartrun\.app"/);
   assert.equal(buildGradle.includes('com.girirajpower.buildnow'), false);
-  assert.match(buildGradle, /versionCode\s+16\b/);
-  assert.match(buildGradle, /versionName\s+"1\.1\.5"/);
+  assert.match(buildGradle, /versionCode\s+17\b/);
+  assert.match(buildGradle, /versionName\s+"1\.1\.6"/);
   assert.match(buildGradle, /debuggable\s+false/);
   assert.match(buildGradle, /minifyEnabled\s+true/);
   assert.match(buildGradle, /shrinkResources\s+true/);
+  assert.match(buildGradle, /debugSymbolLevel\s+'(SYMBOL_TABLE|FULL)'/);
+  assert.match(buildGradle, /useLegacyPackaging\s*=\s*false/);
   assert.match(variablesGradle, /compileSdkVersion\s*=\s*36\b/);
   assert.match(variablesGradle, /targetSdkVersion\s*=\s*36\b/);
 
@@ -111,9 +113,9 @@ test('App version is set consistently to 16 (1.1.5), targets API 36, and passes 
   assert.match(proguard, /in\.smartrun\.app\.MainActivity\$\*/);
   assert.match(proguard, /com\.google\.android\.play\.core\.appupdate\.\*\*/);
 
-  assert.equal(packageJson.version, '1.1.5');
-  assert.match(viteConfig, /APP_VERSION_CODE\s*=\s*16\b/);
-  assert.match(versionTs, /APP_VERSION_CODE\s*=\s*16\b/);
-  assert.equal(publicVersionJson.version, '1.1.5');
-  assert.equal(publicVersionJson.versionCode, 16);
+  assert.equal(packageJson.version, '1.1.6');
+  assert.match(viteConfig, /APP_VERSION_CODE\s*=\s*17\b/);
+  assert.match(versionTs, /APP_VERSION_CODE\s*=\s*17\b/);
+  assert.equal(publicVersionJson.version, '1.1.6');
+  assert.equal(publicVersionJson.versionCode, 17);
 });
