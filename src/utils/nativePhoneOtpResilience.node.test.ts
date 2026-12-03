@@ -336,3 +336,31 @@ test('logs native breadcrumbs to console and Crashlytics while never leaking pho
   assert.equal(sanitized.includes('482910'), false);
   assert.equal(sanitized.includes('[REDACTED]'), true);
 });
+
+test('Firebase Crashlytics SDK is installed and wired across package.json, Android Gradle, Capacitor, and ProGuard', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = process.cwd();
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.ok(pkg.dependencies?.['@capacitor-firebase/crashlytics'], 'package.json must include @capacitor-firebase/crashlytics');
+
+  const rootGradle = fs.readFileSync(path.join(root, 'android/build.gradle'), 'utf8');
+  assert.match(rootGradle, /com\.google\.firebase:firebase-crashlytics-gradle/);
+
+  const appGradle = fs.readFileSync(path.join(root, 'android/app/build.gradle'), 'utf8');
+  assert.match(appGradle, /apply plugin:\s*['"]com\.google\.firebase\.crashlytics['"]/);
+  assert.match(appGradle, /com\.google\.firebase:firebase-crashlytics/);
+
+  const varsGradle = fs.readFileSync(path.join(root, 'android/variables.gradle'), 'utf8');
+  assert.match(varsGradle, /firebaseCrashlyticsVersion\s*=\s*['"]19\.4\.1['"]/);
+
+  const capSettings = fs.readFileSync(path.join(root, 'android/capacitor.settings.gradle'), 'utf8');
+  assert.match(capSettings, /:capacitor-firebase-crashlytics/);
+
+  const capBuild = fs.readFileSync(path.join(root, 'android/app/capacitor.build.gradle'), 'utf8');
+  assert.match(capBuild, /:capacitor-firebase-crashlytics/);
+
+  const proguard = fs.readFileSync(path.join(root, 'android/app/proguard-rules.pro'), 'utf8');
+  assert.match(proguard, /io\.capawesome\.capacitorjs\.plugins\.firebase\.crashlytics\.\*\*/);
+});

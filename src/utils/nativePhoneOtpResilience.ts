@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import {
   OTP_RESEND_COOLDOWN_SECONDS,
   parseIndianMobileNumber,
@@ -440,8 +441,42 @@ export function buildNativeOtpBreadcrumbMessage(
   return parts.join(' ');
 }
 
+let cachedCrashlyticsPluginPromise:
+  | Promise<{ log: (options: { message: string }) => Promise<void> } | null>
+  | null = null;
+
+function loadCapacitorCrashlyticsPlugin(): Promise<{ log: (options: { message: string }) => Promise<void> } | null> {
+  if (!cachedCrashlyticsPluginPromise) {
+    cachedCrashlyticsPluginPromise = import('@capacitor-firebase/crashlytics')
+      .then((mod) => (mod?.FirebaseCrashlytics && typeof mod.FirebaseCrashlytics.log === 'function' ? mod.FirebaseCrashlytics : null))
+      .catch(() => null);
+  }
+  return cachedCrashlyticsPluginPromise;
+}
+
 function resolveRuntimeCrashlyticsLogger(): ((message: string) => void | Promise<void>) | null {
   try {
+    if (Capacitor.isNativePlatform()) {
+      return async (message: string) => {
+        try {
+          const plugin = await loadCapacitorCrashlyticsPlugin();
+          if (plugin) {
+            await plugin.log({ message });
+            return;
+          }
+        } catch {}
+
+        try {
+          const globalObj = globalThis as any;
+          const capPlugins = globalObj?.Capacitor?.Plugins;
+          const fallbackPlugin = capPlugins?.FirebaseCrashlytics || capPlugins?.Crashlytics;
+          if (fallbackPlugin && typeof fallbackPlugin.log === 'function') {
+            await fallbackPlugin.log({ message });
+          }
+        } catch {}
+      };
+    }
+
     const globalObj = globalThis as any;
     const capPlugins = globalObj?.Capacitor?.Plugins;
     const pluginCrashlytics = capPlugins?.FirebaseCrashlytics || capPlugins?.Crashlytics;

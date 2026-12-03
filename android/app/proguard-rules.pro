@@ -57,6 +57,7 @@
 -keep class com.google.android.gms.internal.firebase-auth-api.** { *; }
 -keep class androidx.browser.customtabs.** { *; }
 -keep class io.capawesome.capacitorjs.plugins.firebase.authentication.** { *; }
+-keep class io.capawesome.capacitorjs.plugins.firebase.crashlytics.** { *; }
 -keep class androidx.credentials.** { *; }
 -keep class com.google.android.gms.fido.** { *; }
 -keep class com.google.android.gms.auth.blockstore.** { *; }
