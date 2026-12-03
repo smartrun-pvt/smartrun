@@ -9,8 +9,8 @@ android {
         applicationId "in.smartrun.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 17
-        versionName "1.1.6"
+        versionCode 18
+        versionName '1.1.7'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // Only bundle English resources (removes 80+ unused AndroidX/Google Play services locale string bloat)
         resourceConfigurations += ['en']
