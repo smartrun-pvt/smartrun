@@ -50,6 +50,21 @@ import {
   getNativePendingPhoneVerification,
   clearNativePendingPhoneVerification
 } from '../utils/otpAutofill';
+import {
+  durableGetItem,
+  durableGetItemAsync,
+  durableSetItem,
+  durableRemoveItem
+} from '../lib/durableStorage';
+import {
+  NATIVE_PENDING_PHONE_OTP_STORAGE_KEY,
+  NATIVE_PENDING_PHONE_OTP_TTL_MS,
+  createPendingOtpSessionStore,
+  isPendingNativeOtpSessionExpired,
+  resolveNativePhoneAuthErrorMessage,
+  logNativeOtpBreadcrumb,
+  type PersistedNativeOtpSession
+} from '../utils/nativePhoneOtpResilience';
 import { getAuthHeaders, setServerAuthToken } from './serverAuthService';
 
 export { sanitizeCustomerName };
@@ -137,10 +152,23 @@ function clearNativePhoneListeners(): void {
   activeNativeFailedSub = null;
 }
 
-const PENDING_PHONE_OTP_STORAGE_KEY = 'smartrun_pending_phone_otp_v1';
-const PENDING_PHONE_OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const PENDING_PHONE_OTP_STORAGE_KEY = NATIVE_PENDING_PHONE_OTP_STORAGE_KEY;
+const PENDING_PHONE_OTP_TTL_MS = NATIVE_PENDING_PHONE_OTP_TTL_MS; // 10 minutes
+
+const pendingOtpDurableStore = createPendingOtpSessionStore(
+  {
+    getItem: durableGetItem,
+    getItemAsync: durableGetItemAsync,
+    setItem: durableSetItem,
+    removeItem: durableRemoveItem
+  },
+  PENDING_PHONE_OTP_STORAGE_KEY,
+  PENDING_PHONE_OTP_TTL_MS
+);
 
 export interface PendingPhoneOtpSession {
+  phone10?: string;
+  sentAt?: number;
   phone: string; // E.164 (+91XXXXXXXXXX)
   provider: 'firebase';
   channel?: 'native' | 'web';
@@ -152,8 +180,23 @@ export interface PendingPhoneOtpSession {
 
 export function savePendingPhoneOtpSession(session: PendingPhoneOtpSession): void {
   try {
-    if (typeof window === 'undefined' || !session?.phone) return;
-    localStorage.setItem(PENDING_PHONE_OTP_STORAGE_KEY, JSON.stringify(session));
+    if (!session?.phone && !session?.phone10) return;
+    if (!session.verificationId) return;
+    const sentAt = Number(session.sentAt ?? session.createdAt) || Date.now();
+    pendingOtpDurableStore.save(
+      {
+        phone10: session.phone10,
+        phone: session.phone,
+        verificationId: session.verificationId,
+        sentAt,
+        createdAt: sentAt,
+        provider: 'firebase',
+        channel: session.channel || (Capacitor.isNativePlatform() ? 'native' : 'web'),
+        authInstance: session.authInstance,
+        purpose: session.purpose || 'login'
+      },
+      sentAt
+    );
   } catch {}
 }
 
@@ -163,72 +206,88 @@ export function clearPendingPhoneOtpSession(options?: { keepVerifiedProof?: bool
   if (!options?.keepVerifiedProof) {
     lastVerifiedFirebasePhoneProof = null;
   }
-  try {
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem(PENDING_PHONE_OTP_STORAGE_KEY);
-    }
-  } catch {}
+  pendingOtpDurableStore.clear();
   clearNativePendingPhoneVerification();
 }
 
-export function getPendingPhoneOtpSession(): PendingPhoneOtpSession | null {
+function hydrateInMemoryPendingOtpState(
+  session: PersistedNativeOtpSession,
+  isNative: boolean
+): PersistedNativeOtpSession {
+  lastSentPhoneNumber = session.phone;
+  if (!activeOtpFlowStartedAt && session.sentAt) {
+    activeOtpFlowStartedAt = session.sentAt;
+  }
+  if (isNative && session.channel !== 'web') {
+    activeNativeVerificationId = session.verificationId;
+  } else if (!isNative) {
+    activeWebVerificationId = session.verificationId;
+    activeWebAuthInstanceKind = session.authInstance === 'fallback' ? 'fallback' : 'primary';
+  }
+  return session;
+}
+
+function readNativeSharedPrefsPendingSession(): PersistedNativeOtpSession | null {
+  if (!Capacitor.isNativePlatform()) return null;
+  const nativePending = getNativePendingPhoneVerification();
+  if (!nativePending?.verificationId) return null;
+
+  const sentAt = Number(nativePending.timestamp) || 0;
+  if (isPendingNativeOtpSessionExpired(sentAt, Date.now(), PENDING_PHONE_OTP_TTL_MS)) {
+    clearNativePendingPhoneVerification();
+    return null;
+  }
+
+  const parsedPhone = parseIndianMobileNumber(nativePending.phone || '');
+  if (!parsedPhone.valid) return null;
+
+  const session: PersistedNativeOtpSession = {
+    phone10: parsedPhone.clean10,
+    verificationId: nativePending.verificationId,
+    sentAt,
+    phone: parsedPhone.e164,
+    provider: 'firebase',
+    channel: 'native',
+    purpose: 'login',
+    createdAt: sentAt
+  };
+  return hydrateInMemoryPendingOtpState(session, true);
+}
+
+export function getPendingPhoneOtpSession(): PersistedNativeOtpSession | null {
   const isNative = Capacitor.isNativePlatform();
 
-  // 1. Check native Android SharedPreferences first (survives WebView / Activity destruction during RecaptchaActivity)
-  if (isNative) {
-    const nativePending = getNativePendingPhoneVerification();
-    if (nativePending?.verificationId) {
-      const formatted = nativePending.phone ? formatToE164Phone(nativePending.phone) : '';
-      const session: PendingPhoneOtpSession = {
-        phone: formatted,
-        provider: 'firebase',
-        channel: 'native',
-        verificationId: nativePending.verificationId,
-        createdAt: nativePending.timestamp
-      };
-      activeNativeVerificationId = nativePending.verificationId;
-      if (formatted) {
-        lastSentPhoneNumber = formatted;
-      }
-      if (!activeOtpFlowStartedAt && nativePending.timestamp) {
-        activeOtpFlowStartedAt = nativePending.timestamp;
-      }
-      return session;
-    }
+  // 1. Check durableStorage (memory cache + localStorage synced with Capacitor Preferences)
+  const stored = pendingOtpDurableStore.readSync();
+  if (stored) {
+    return hydrateInMemoryPendingOtpState(stored, isNative);
   }
 
-  // 2. Fallback to localStorage (survives page reload / WebView refresh for Firebase sessions)
-  try {
-    if (typeof window === 'undefined') return null;
-    const raw = localStorage.getItem(PENDING_PHONE_OTP_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as PendingPhoneOtpSession;
-    if (!parsed || !parsed.phone || !parsed.createdAt) {
-      localStorage.removeItem(PENDING_PHONE_OTP_STORAGE_KEY);
-      return null;
-    }
-    if (Date.now() - Number(parsed.createdAt) > PENDING_PHONE_OTP_TTL_MS) {
-      localStorage.removeItem(PENDING_PHONE_OTP_STORAGE_KEY);
-      return null;
-    }
-    if (parsed.provider === 'firebase' && parsed.verificationId) {
-      const formatted = formatToE164Phone(parsed.phone);
-      lastSentPhoneNumber = formatted;
-      if (!activeOtpFlowStartedAt && parsed.createdAt) {
-        activeOtpFlowStartedAt = Number(parsed.createdAt);
-      }
-      if (isNative && parsed.channel !== 'web') {
-        activeNativeVerificationId = parsed.verificationId;
-      } else if (!isNative) {
-        activeWebVerificationId = parsed.verificationId;
-        activeWebAuthInstanceKind = parsed.authInstance === 'fallback' ? 'fallback' : 'primary';
-      }
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
+  // 2. Fallback to native Android SharedPreferences bridge if present
+  if (isNative) {
+    const nativeSession = readNativeSharedPrefsPendingSession();
+    if (nativeSession) return nativeSession;
   }
+
+  return null;
+}
+
+export async function getPendingPhoneOtpSessionAsync(): Promise<PersistedNativeOtpSession | null> {
+  const isNative = Capacitor.isNativePlatform();
+
+  // 1. Async read from durableStorage (checks memory/localStorage, then Capacitor Preferences)
+  const stored = await pendingOtpDurableStore.readAsync();
+  if (stored) {
+    return hydrateInMemoryPendingOtpState(stored, isNative);
+  }
+
+  // 2. Fallback to native Android SharedPreferences bridge if present
+  if (isNative) {
+    const nativeSession = readNativeSharedPrefsPendingSession();
+    if (nativeSession) return nativeSession;
+  }
+
+  return null;
 }
 
 /**
@@ -297,25 +356,32 @@ export function formatFirebasePhoneError(err: any): FirebaseDiagnostic {
         resolution: 'Go to Firebase Console -> Authentication -> Sign-in method -> Phone -> Enable Phone & allow India (+91).'
       };
 
-    case 'auth/missing-client-identifier':
+    case 'auth/missing-client-identifier': {
+      const nativeAuthMsg = resolveNativePhoneAuthErrorMessage(code, Capacitor.isNativePlatform());
       return {
         code,
         userMessage:
+          nativeAuthMsg ||
           'Unable to verify Android app identity with Firebase (Play Integrity & reCAPTCHA check failed). For sideloaded APKs, ensure Chrome is enabled, upload keystore SHA-1 & SHA-256 are registered in Firebase Console with a fresh google-services.json, or install via Play Internal Testing.',
         technicalCause:
           rawMsg || 'Play Integrity verification failed (expected on sideloaded APKs outside Google Play) and the Chrome Custom Tab reCAPTCHA fallback did not complete.',
         resolution:
           '1. Register your exact signing keystore SHA-1 & SHA-256 in Firebase Console -> Project Settings -> Android app (in.smartrun.app) and download a fresh google-services.json.\n2. Ensure Chrome Custom Tabs are enabled and /__/auth/* is not intercepted by App Links.\n3. For silent Play Integrity verification, install via Google Play Internal Testing.'
       };
+    }
 
     case 'auth/invalid-app-credential':
-    case 'auth/app-not-authorized':
+    case 'auth/app-not-authorized': {
+      const nativeAuthMsg = resolveNativePhoneAuthErrorMessage(code, Capacitor.isNativePlatform());
       return {
         code,
-        userMessage: `Firebase Error (${code}): App credentials or reCAPTCHA check failed for "${currentHost}".`,
+        userMessage:
+          nativeAuthMsg ||
+          `Firebase Error (${code}): App credentials or reCAPTCHA check failed for "${currentHost}".`,
         technicalCause: 'reCAPTCHA token or Android Play Integrity / SHA-256 certificate is missing or invalid.',
         resolution: `1. Ensure "${currentHost}" is in Firebase Authorized Domains.\n2. On Android, add your debug & release SHA-1 and SHA-256 fingerprints in Firebase Project Settings -> Your Apps (in.smartrun.app).`
       };
+    }
 
     case 'auth/captcha-check-failed':
       return {
@@ -893,7 +959,7 @@ export async function sendFirebasePhoneOtp(
   // 1. Native Android & iOS Capacitor Platform Phone Auth (Firebase Native SDK + Play Integrity)
   if (Capacitor.isNativePlatform()) {
     try {
-      console.log(`[Native Firebase Phone Auth] Initiating native verification for ${formattedPhone}...`);
+      logNativeOtpBreadcrumb('send_start');
       const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
 
       const nativeResult = await new Promise<SendFirebaseOtpResult>(async (resolve) => {
@@ -916,6 +982,7 @@ export async function sendFirebasePhoneOtp(
         activeNativeCompletedSub = await FirebaseAuthentication.addListener('phoneVerificationCompleted', async (event) => {
           if (requestSeq !== activeSendRequestSeq || hasHandledCompletion) return;
           hasHandledCompletion = true;
+          logNativeOtpBreadcrumb('auto_verified');
 
           const retrievedCode = (event?.verificationCode || '').replace(/\D/g, '').slice(0, 6);
           if (retrievedCode.length === 6) {
@@ -988,10 +1055,10 @@ export async function sendFirebasePhoneOtp(
 
               // Wait briefly for phoneCodeSent if verificationCode arrived milliseconds earlier
               if (retrievedCode.length === 6 && !activeNativeVerificationId) {
-                getPendingPhoneOtpSession();
+                await getPendingPhoneOtpSessionAsync();
                 if (!activeNativeVerificationId) {
                   await new Promise((r) => setTimeout(r, 350));
-                  getPendingPhoneOtpSession();
+                  await getPendingPhoneOtpSessionAsync();
                 }
               }
 
@@ -1078,19 +1145,22 @@ export async function sendFirebasePhoneOtp(
         activeNativeCodeSentSub = await FirebaseAuthentication.addListener('phoneCodeSent', (event) => {
           if (requestSeq !== activeSendRequestSeq) return;
           if (event?.verificationId) {
+            const sentAt = Date.now();
             activeNativeVerificationId = event.verificationId;
             savePendingPhoneOtpSession({
+              phone10: parsedPhone.clean10,
               phone: formattedPhone,
               provider: 'firebase',
               channel: 'native',
               purpose,
               verificationId: event.verificationId,
-              createdAt: Date.now()
+              sentAt,
+              createdAt: sentAt
             });
           }
           if (!hasResolved) {
             hasResolved = true;
-            console.log('[Native Firebase Phone Auth] phoneCodeSent event received, verificationId:', event.verificationId);
+            logNativeOtpBreadcrumb('code_sent');
             cleanupWaiters();
             resolve({
               success: true,
@@ -1104,10 +1174,13 @@ export async function sendFirebasePhoneOtp(
         activeNativeFailedSub = await FirebaseAuthentication.addListener('phoneVerificationFailed', (event) => {
           if (!hasResolved) {
             hasResolved = true;
-            console.error('[Native Firebase Phone Auth] phoneVerificationFailed event:', event);
             cleanupWaiters();
             clearNativePhoneListeners();
             const diagnostic = formatFirebasePhoneError(event);
+            logNativeOtpBreadcrumb('failed', {
+              errorCode: diagnostic.code,
+              source: 'phoneVerificationFailed'
+            });
             resolve({
               success: false,
               formattedPhone,
@@ -1123,7 +1196,7 @@ export async function sendFirebasePhoneOtp(
           if (!hasResolved) {
             hasResolved = true;
             cleanupWaiters();
-            console.warn('[Native Firebase Phone Auth] Timed out waiting for phoneCodeSent event...');
+            logNativeOtpBreadcrumb('timeout', { source: 'send_watchdog' });
             resolve({
               success: false,
               formattedPhone,
@@ -1139,8 +1212,11 @@ export async function sendFirebasePhoneOtp(
             hasResolved = true;
             cleanupWaiters();
             clearNativePhoneListeners();
-            console.error('[Native Firebase Phone Auth] signInWithPhoneNumber invocation error:', nativeErr);
             const diagnostic = formatFirebasePhoneError(nativeErr);
+            logNativeOtpBreadcrumb('failed', {
+              errorCode: diagnostic.code,
+              source: 'signInWithPhoneNumber'
+            });
             resolve({
               success: false,
               formattedPhone,
@@ -1167,12 +1243,18 @@ export async function sendFirebasePhoneOtp(
           'Unable to complete native phone verification on this Android build. Please verify SHA-1/SHA-256 and Play Integrity in Firebase Console.',
       };
     } catch (pluginErr: any) {
-      console.warn('[Native Firebase Phone Auth] Native plugin unavailable or error:', pluginErr);
       clearNativePhoneListeners();
+      const diagnostic = formatFirebasePhoneError(pluginErr);
+      logNativeOtpBreadcrumb('failed', {
+        errorCode: diagnostic.code,
+        source: 'native_plugin'
+      });
       return {
         success: false,
         formattedPhone,
+        diagnostic,
         error:
+          diagnostic.userMessage ||
           pluginErr?.message ||
           'Native Firebase Phone Auth is unavailable in this build. Please reinstall from Google Play or rebuild the signed APK.',
       };
@@ -1372,9 +1454,17 @@ export async function verifyFirebaseOtpAndBridgeToSupabase(
     };
   }
 
-  // Hydrate persisted verificationId if WebView or mobile browser reloaded after SMS dispatch
+  // Hydrate persisted verificationId from durableStorage (Capacitor Preferences) if Android recreated
+  // or killed the app/WebView after SMS dispatch.
   if (!activeNativeVerificationId && !activeConfirmationResult && !activeWebVerificationId) {
-    getPendingPhoneOtpSession();
+    const restoredPending = await getPendingPhoneOtpSessionAsync();
+    if (restoredPending && phoneOverride) {
+      const override10 = formatToE164Phone(phoneOverride).replace(/\D/g, '').slice(-10);
+      if (override10 && restoredPending.phone10 !== override10) {
+        activeNativeVerificationId = null;
+        activeWebVerificationId = null;
+      }
+    }
   }
 
   const verifiedPhoneNumber = phoneOverride ? formatToE164Phone(phoneOverride) : lastSentPhoneNumber;
@@ -1441,7 +1531,6 @@ export async function verifyFirebaseOtpAndBridgeToSupabase(
       clearNativePhoneListeners();
       console.log('[Native Firebase Phone Auth] Successfully verified OTP! Native User UID:', signInResult.user?.uid);
     } catch (err: any) {
-      console.error('[Native Firebase Phone Auth] OTP confirmation failed:', err);
       // Race recovery: Android Play Services onVerificationCompleted may have already verified
       // and consumed this exact OTP milliseconds before manual confirmVerificationCode ran.
       if (inFlightNativeVerificationPromise && inFlightNativeVerificationPhone) {
@@ -1470,6 +1559,10 @@ export async function verifyFirebaseOtpAndBridgeToSupabase(
           clearNativePhoneListeners();
         } else {
           const diagnostic = formatFirebasePhoneError(err);
+          logNativeOtpBreadcrumb('failed', {
+            errorCode: diagnostic.code,
+            source: 'confirmVerificationCode'
+          });
           if (isExpiredOtpErrorCode(diagnostic.code)) {
             clearPendingPhoneOtpSession();
             clearNativePhoneListeners();
@@ -1622,9 +1715,13 @@ export async function verifyPhoneOtpOnly(
     };
   }
 
-  // Hydrate persisted verificationId if Android WebView or browser restarted after RecaptchaActivity
+  // Hydrate persisted verificationId from durableStorage if Android WebView or browser restarted
   if (!activeNativeVerificationId && !activeConfirmationResult && !activeWebVerificationId) {
-    getPendingPhoneOtpSession();
+    const restoredPending = await getPendingPhoneOtpSessionAsync();
+    if (restoredPending && restoredPending.phone10 !== parsedTarget.clean10) {
+      activeNativeVerificationId = null;
+      activeWebVerificationId = null;
+    }
   }
 
   if (isRecentFirebasePhoneProofValid(lastVerifiedFirebasePhoneProof, formattedPhone)) {

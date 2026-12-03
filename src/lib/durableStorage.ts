@@ -11,7 +11,8 @@ const CRITICAL_KEYS = [
   'giriraj_active_user_scope',
   'smartrun_last_known_user',
   'giriraj_phone_auth_credentials',
-  'giriraj_auth_recovery_snapshot'
+  'giriraj_auth_recovery_snapshot',
+  'smartrun_pending_phone_otp_v1'
 ];
 
 /**

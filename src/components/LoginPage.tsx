@@ -20,6 +20,7 @@ import {
   X
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
 import {
   cancelPasskeyCeremony,
   getPasskeyAssertion,
@@ -48,6 +49,7 @@ import {
   renderVisibleRecaptchaVerifier,
   isVisibleRecaptchaVerified,
   getPendingPhoneOtpSession,
+  getPendingPhoneOtpSessionAsync,
   clearPendingPhoneOtpSession
 } from '../services/firebaseAuthService';
 import { updateGAConsent } from '../utils/analytics';
@@ -63,7 +65,6 @@ import {
   shouldArmNativeSmsConsent,
   parseIndianMobileNumber,
   shouldResetOtpSessionOnIdentifierChange,
-  shouldRestorePendingOtpSession,
   NATIVE_SLOW_SEND_NOTICE_MS,
   NATIVE_SLOW_SEND_INFO_MESSAGE,
   OTP_RESEND_COOLDOWN_SECONDS,
@@ -76,6 +77,10 @@ import {
   type RecaptchaDisplayMode,
   type RecaptchaWidgetStatus
 } from '../utils/firebaseAuthDomain';
+import {
+  canRestoreNativeOtpSessionForPhone,
+  shouldClearPendingSessionOnPhoneChange
+} from '../utils/nativePhoneOtpResilience';
 
 interface LoginPageProps {
   onAuthSuccess: (phone: string, name: string, email?: string, userObj?: any, options?: { isNewRegistration?: boolean }) => void;
@@ -669,47 +674,72 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
     };
   }, [isListeningForWebOtp, otpAttemptId]);
 
-  // Restore pending OTP verification session if Android recreated WebView or user returned
-  // from Firebase RecaptchaActivity / Chrome Custom Tab with an already-dispatched OTP SMS.
+  // Restore pending OTP verification session if Android recreated or killed the app/WebView
+  // during the send step, on mount and whenever Capacitor appStateChange transitions to active.
   useEffect(() => {
-    const restorePendingSession = () => {
-      const pending = getPendingPhoneOtpSession();
-      if (!pending || !pending.phone) return;
+    let isCancelled = false;
+    let appStateHandle: { remove: () => Promise<void> } | null = null;
 
-      const shouldRestore = shouldRestorePendingOtpSession({
+    const restorePendingSession = async () => {
+      const pending = await getPendingPhoneOtpSessionAsync();
+      if (isCancelled || !pending) return;
+
+      const decision = canRestoreNativeOtpSessionForPhone({
+        session: pending,
+        enteredIdentifier: identifierRef.current,
         authStep,
         hasCompletedAuth: hasCompletedPhoneAuthRef.current,
-        isBusy: isSendingOtpRef.current || isVerifyingOtpRef.current,
-        currentIdentifier: identifierRef.current,
-        pendingPhone: pending.phone,
-        pendingPurpose: pending.purpose
+        isBusy: isSendingOtpRef.current || isVerifyingOtpRef.current
       });
-      if (!shouldRestore) return;
+      if (!decision.shouldRestore) return;
 
-      const parsedPending = parseIndianMobileNumber(pending.phone);
-      if (!parsedPending.valid) return;
-
-      setIdentifier((prev) => (prev.trim() ? prev : parsedPending.clean10));
-      setSentToPhone(parsedPending.e164);
+      setIdentifier((prev) => (prev.trim() ? prev : decision.phone10));
+      setSentToPhone(decision.phoneE164);
       setOtpSent(true);
       setShowSecondField(true);
       setIsWaitingOtp(false);
       setIsLoading(false);
+      setOtpCooldown(decision.resendCooldownSeconds);
       setOtpAttemptId((prev) => (prev > 0 ? prev : 1));
     };
 
-    restorePendingSession();
+    void restorePendingSession();
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
-        restorePendingSession();
+        void restorePendingSession();
       }
     };
+    const handleWindowFocus = () => {
+      void restorePendingSession();
+    };
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
-    window.addEventListener('focus', restorePendingSession);
+    window.addEventListener('focus', handleWindowFocus);
+
+    if (Capacitor.isNativePlatform()) {
+      CapApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) {
+          void restorePendingSession();
+        }
+      })
+        .then((handle) => {
+          if (isCancelled) {
+            void handle.remove().catch(() => {});
+          } else {
+            appStateHandle = handle;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      isCancelled = true;
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      window.removeEventListener('focus', restorePendingSession);
+      window.removeEventListener('focus', handleWindowFocus);
+      if (appStateHandle) {
+        void appStateHandle.remove().catch(() => {});
+        appStateHandle = null;
+      }
     };
   }, [authStep]);
 
@@ -2108,6 +2138,17 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                         setCaptchaMode('invisible');
                         setOtpCooldown(0);
                         setIsWaitingOtp(false);
+                      } else if (!otpSent) {
+                        const existingPending = getPendingPhoneOtpSession();
+                        if (
+                          existingPending &&
+                          shouldClearPendingSessionOnPhoneChange({
+                            pendingPhone10: existingPending.phone10,
+                            nextIdentifier: val
+                          })
+                        ) {
+                          clearPendingPhoneOtpSession();
+                        }
                       }
                       if (!isPhoneInput(val) && val.includes('@')) {
                         setShowSecondField(true);
@@ -2268,7 +2309,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
                               : 'text-amber-600 hover:text-amber-700 font-bold underline underline-offset-2 decoration-amber-400/70 active:scale-95 cursor-pointer'
                           }`}
                         >
-                          {otpCooldown > 0 ? `Resend (${otpCooldown}s)` : 'Resend'}
+                          {otpCooldown > 0 ? `Resend OTP (${otpCooldown}s)` : 'Resend OTP'}
                         </button>
                       </div>
                     </div>

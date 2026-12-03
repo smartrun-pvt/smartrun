@@ -20,6 +20,9 @@ import { SEOHead } from './components/SEOHead';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { registerRoutePrefetchers, scheduleIdlePrefetch } from './utils/routePrefetch';
 import { shouldRedirectGuestMenuToProfile } from './utils/guestMenuPolicy';
+import { durableRemoveItem } from './lib/durableStorage';
+import { NATIVE_PENDING_PHONE_OTP_STORAGE_KEY } from './utils/nativePhoneOtpResilience';
+import { clearNativePendingPhoneVerification } from './utils/otpAutofill';
 
 const loadLoginPage = () => import('./components/LoginPage').then((m) => ({ default: m.LoginPage }));
 const loadProfileView = () => import('./components/ProfileView').then((m) => ({ default: m.ProfileView }));
@@ -1926,10 +1929,12 @@ export default function App() {
     activeUserIdRef.current = null;
     subscribedUserIdRef.current = null;
 
-    // Reset session alert key so next login receives notification
+    // Reset session alert key and any persisted pending OTP session synchronously before /login mounts
     try {
       sessionStorage.removeItem('giriraj_session_alert_sent');
     } catch {}
+    durableRemoveItem(NATIVE_PENDING_PHONE_OTP_STORAGE_KEY);
+    clearNativePendingPhoneVerification();
 
     // 1. Immediately cancel all active real-time subscriptions to prevent background queries
     if (unsubscribeOrdersRef.current) {
