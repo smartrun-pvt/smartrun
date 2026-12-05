@@ -192,4 +192,12 @@ curl -i -X PATCH http://localhost:3000/api/auth/passkey/cred-test-1 \
 # Expectation: HTTP/1.1 400 Bad Request with {"success":false,"error":"Passkey name cannot be empty."}
 ```
 
+## 27. Test Live Order Early Delivery & Arrival Highlight Edge Cases
+```bash
+# Run deterministic unit tests covering delivered-early, reached-early, on-time, late, cancelled, and synthetic-ETA skew rejection
+npx --yes tsx --test src/utils/deliveryTimingHelper.node.test.ts
+# Expectation: 11/11 passing; when delivered, LiveOrderRealMap is hidden and DeliveredHeroBanner renders in its place ("Order delivered X min earlier" when >= 1 min early, or "Order delivered" when on time/late); active orders keep the map visible with the early-reached banner below it
+```
+
+
 

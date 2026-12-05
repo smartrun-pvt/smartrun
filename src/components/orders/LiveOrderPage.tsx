@@ -33,6 +33,8 @@ import {
   RiderReviewCard,
   OrderProductReviewCard
 } from './OrderReviewComponents';
+import { EarlyDeliveryBanner, DeliveredHeroBanner } from './EarlyDeliveryBanner';
+import { getDeliveredTimeFormatted, getEarlyDeliveryInfo } from '../../utils/deliveryTimingHelper';
 import { HelpCenterSubPage } from '../profile/HelpCenterSubPage';
 import { SEOHead } from '../SEOHead';
 
@@ -494,7 +496,18 @@ export const LiveOrderPage = ({
     return null;
   }, [backendRider, order]);
 
-  const isDelivered = (order?.status || '').toLowerCase() === 'delivered';
+  const isDelivered =
+    (order?.status || '').toLowerCase() === 'delivered' ||
+    (order?.delivery?.status || '').toLowerCase() === 'delivered';
+  const currentHalfMinute = Math.floor(currentTime / 30000);
+  const earlyDeliveryInfo = useMemo(
+    () => getEarlyDeliveryInfo(order, currentHalfMinute * 30000),
+    [order, currentHalfMinute]
+  );
+  const deliveredTimeFormatted = useMemo(
+    () => (isDelivered ? getDeliveredTimeFormatted(order) : null),
+    [isDelivered, order]
+  );
 
   // Single Status Pill display above the map (driven directly by backend order status)
   const statusPill = useMemo(() => {
@@ -893,27 +906,40 @@ export const LiveOrderPage = ({
         </div>
       )}
 
-      {/* Borderless Equal Box Real Map touching both sides of the screen edge-to-edge */}
-      <div className="w-full border-none overflow-hidden bg-slate-50">
-        <LiveOrderRealMap
-          warehouse={WAREHOUSE_LOCATION}
-          destination={mapDestination}
-          distanceKm={deliveryDistanceKm}
-          isOutForDelivery={isOutForDelivery}
-          isPartnerAssigned={isPartnerAssigned}
-          riderLocation={liveRiderLocation}
-          deliveryPartnerName={deliveryPartnerName}
-          riderAvatarUrl={assignedRider?.avatarUrl || (assignedRider as any)?.avatar_url || null}
-          riderBikeNumber={(assignedRider as any)?.vehicleNumber || (assignedRider as any)?.vehicle_number || (assignedRider as any)?.vehicle_no || null}
-          orderStatus={order?.status}
-          onRouteCalculated={setGoogleRouteInfo}
+      {/* When delivered, hide map and show celebratory delivered / early-delivery hero in its place */}
+      {isDelivered ? (
+        <DeliveredHeroBanner
+          earlyInfo={earlyDeliveryInfo}
+          deliveredTimeFormatted={deliveredTimeFormatted}
         />
-      </div>
+      ) : (
+        <div
+          data-testid="live-order-map-container"
+          className="w-full border-none overflow-hidden bg-slate-50"
+        >
+          <LiveOrderRealMap
+            warehouse={WAREHOUSE_LOCATION}
+            destination={mapDestination}
+            distanceKm={deliveryDistanceKm}
+            isOutForDelivery={isOutForDelivery}
+            isPartnerAssigned={isPartnerAssigned}
+            riderLocation={liveRiderLocation}
+            deliveryPartnerName={deliveryPartnerName}
+            riderAvatarUrl={assignedRider?.avatarUrl || (assignedRider as any)?.avatar_url || null}
+            riderBikeNumber={(assignedRider as any)?.vehicleNumber || (assignedRider as any)?.vehicle_number || (assignedRider as any)?.vehicle_no || null}
+            orderStatus={order?.status}
+            onRouteCalculated={setGoogleRouteInfo}
+          />
+        </div>
+      )}
 
       {/* Main Page Body (Clean separate section layout, no double box nesting) */}
       <main className="flex-1 w-full max-w-2xl mx-auto p-4 sm:px-6 pt-4 sm:pt-6 pb-28 sm:pb-20">
         {/* Container identified with live-order-details-modal for seamless targeting */}
         <div id="live-order-details-modal" className="space-y-4 sm:space-y-5">
+          {/* Early Arrival Highlight (shown below map when delivery partner reaches early) */}
+          {!isDelivered && earlyDeliveryInfo && <EarlyDeliveryBanner info={earlyDeliveryInfo} />}
+
           {/* 1. RIDER DETAILS (Directly above Delivery Destination box when delivery partner is assigned) */}
           {assignedRider && (
             <div className="space-y-3">
