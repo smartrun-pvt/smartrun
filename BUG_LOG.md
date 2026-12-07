@@ -408,6 +408,12 @@
   - **Root Cause**: The repo had no GitHub Actions workflows enforcing tests, typechecks, security/hygiene checks, `/healthz` smoke tests, or Docker/Android builds prior to release; `formatPasskeyError` matched `lowerMsg.includes('timed out')` before checking `NotAllowedError`; and version bumps in `android/app/build.gradle` / `package.json` drifted from `vite.config.ts`, `src/version.ts`, and `public/version.json`.
   - **Permanent Guardrail**: Gate every Web/Container and Android release build in GitHub Actions behind `npm run ci:check` (`scripts/ci-guardrails.mjs` + `npm run lint` + `npm test`); keep versions synchronized across `package.json`, `android/app/build.gradle`, `vite.config.ts`, `src/version.ts`, and `public/version.json`; never interpolate untrusted `${{ github.event.inputs.* }}` directly into workflow shell scripts (always pass via `env:`); and always delete decoded keystores/`google-services.json` in an `if: always()` cleanup step.
 
+- [x] **Bug ID: BUG-CLOUDRUN-049 - Cloud Build Docker Failure (`npm ci` Lockfile Drift: `@google/genai@2.32.0` vs `@google/genai@3.7.0`)**
+  - **Summary**: Cloud Build (`084de475-6530-492c-9d43-2d7132cd7da3`) failed at Dockerfile Step 4 (`npm ci --ignore-scripts`) because `package.json` was updated via Bun in AI Studio (`@google/genai@^3.7.0`) while the repo's `package-lock.json` still pinned `@google/genai@2.32.0`. Hardened `Dockerfile`, `.github/workflows/ci.yml`, and `.github/workflows/android-build.yml` so `npm ci --ignore-scripts` automatically falls back to `npm install --no-audit --no-fund --ignore-scripts` whenever `package-lock.json` is out of sync.
+  - **Root Cause**: AI Studio manages dependencies with Bun (`bun.lock`), leaving any committed `package-lock.json` stale after dependency upgrades; bare `npm ci` exits with `EUSAGE` on any mismatch.
+  - **Permanent Guardrail**: Always chain `npm ci --ignore-scripts || npm install --no-audit --no-fund --ignore-scripts` (and `--omit=dev` in production runner stages) across `Dockerfile` and CI workflows so Cloud Run and GitHub Actions builds never break on Bun-vs-npm lockfile drift.
+
+
 
 
 

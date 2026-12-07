@@ -7,9 +7,9 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 
 # Install dependencies without running lifecycle/postinstall scripts
-# (scripts/patch-capacitor-android.mjs only patches Android Java sources and is not needed for Cloud Run)
+# (falls back to npm install if package-lock.json is missing or out of sync with package.json after Bun updates)
 RUN if [ -f package-lock.json ]; then \
-      npm ci --ignore-scripts; \
+      npm ci --ignore-scripts || npm install --no-audit --no-fund --ignore-scripts; \
     else \
       npm install --no-audit --no-fund --ignore-scripts; \
     fi
@@ -38,7 +38,7 @@ COPY package.json package-lock.json* ./
 
 # Install only production dependencies without running lifecycle/postinstall scripts
 RUN if [ -f package-lock.json ]; then \
-      npm ci --omit=dev --ignore-scripts; \
+      npm ci --omit=dev --ignore-scripts || npm install --omit=dev --no-audit --no-fund --ignore-scripts; \
     else \
       npm install --omit=dev --no-audit --no-fund --ignore-scripts; \
     fi

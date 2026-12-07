@@ -45,7 +45,7 @@ jobs:
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci --ignore-scripts
+            npm ci --ignore-scripts || npm install --no-audit --no-fund --ignore-scripts
           else
             npm install --no-audit --no-fund --ignore-scripts
           fi
@@ -92,7 +92,7 @@ jobs:
           VITE_RAZORPAY_KEY_ID: ${{ vars.VITE_RAZORPAY_KEY_ID }}
         run: |
           if [ -f package-lock.json ]; then
-            npm ci --ignore-scripts
+            npm ci --ignore-scripts || npm install --no-audit --no-fund --ignore-scripts
           else
             npm install --no-audit --no-fund --ignore-scripts
           fi
