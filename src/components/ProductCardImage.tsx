@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ChevronLeft, ChevronRight, Images } from 'lucide-react';
+import { Images } from 'lucide-react';
 import { NEUTRAL_PRODUCT_PLACEHOLDER } from '../data/productColorImages';
 
 interface ProductCardImageProps {
@@ -62,18 +62,6 @@ export const ProductCardImage = React.memo(({
     };
   }, [hasMultipleImages, allImages.length, isHovered, enableHoverRotate]);
 
-  const handlePrev = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setCurrentIndex((prev) => (prev === 0 ? allImages.length - 1 : prev - 1));
-  };
-
-  const handleNext = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setCurrentIndex((prev) => (prev + 1) % allImages.length);
-  };
-
   const handleDotClick = (e: React.MouseEvent, index: number) => {
     e.preventDefault();
     e.stopPropagation();
@@ -113,25 +101,6 @@ export const ProductCardImage = React.memo(({
               {currentIndex + 1}/{allImages.length}
             </span>
           </div>
-
-          {/* Quick Prev / Next Arrow overlays visible on card hover */}
-          <button
-            type="button"
-            onClick={handlePrev}
-            aria-label="Previous product image"
-            className="absolute left-1 top-1/2 -translate-y-1/2 z-20 w-7 h-7 min-w-[28px] min-h-[28px] rounded-full bg-white/95 hover:bg-white text-slate-800 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200 shadow-md cursor-pointer border border-slate-200 active:scale-90"
-          >
-            <ChevronLeft className="w-4 h-4 stroke-[2.5]" />
-          </button>
-
-          <button
-            type="button"
-            onClick={handleNext}
-            aria-label="Next product image"
-            className="absolute right-1 top-1/2 -translate-y-1/2 z-20 w-7 h-7 min-w-[28px] min-h-[28px] rounded-full bg-white/95 hover:bg-white text-slate-800 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200 shadow-md cursor-pointer border border-slate-200 active:scale-90"
-          >
-            <ChevronRight className="w-4 h-4 stroke-[2.5]" />
-          </button>
 
           {/* Interactive Pagination Dots at the bottom of the card image (Minimum 24px Accessible Tap Target) */}
           <div className="absolute bottom-1.5 left-0 right-0 z-20 flex items-center justify-center gap-0.5 px-2 pointer-events-auto">

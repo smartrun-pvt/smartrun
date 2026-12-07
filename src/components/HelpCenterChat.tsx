@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Send,
   Phone,
@@ -20,7 +21,8 @@ import {
   RotateCcw,
   Zap,
   Building2,
-  CreditCard
+  CreditCard,
+  ArrowUpRight
 } from 'lucide-react';
 import { UserProfile, Order, SavedAddress } from '../types';
 import { API_BASE_URL } from '../lib/apiBase';
@@ -31,6 +33,7 @@ import {
   STORE_FAQS,
   SmartChatResponse
 } from '../services/offlineSupportEngine';
+import { sanitizeSafeAppUrl, type RagSource } from '../utils/ragCore';
 
 // Custom Chatbot Logo based on store branding (speech bubble face)
 const ChatbotLogoIcon = ({ className = "w-4 h-4" }: { className?: string }) => (
@@ -61,6 +64,8 @@ export interface Message {
   date?: string;
   needsEscalation?: boolean;
   isOffline?: boolean;
+  isError?: boolean;
+  sources?: RagSource[];
   suggestedActions?: Array<{ label: string; query: string }>;
 }
 
@@ -321,8 +326,13 @@ export const HelpCenterChat = ({
       return;
     }
 
-    // 2. Otherwise ONLINE: Try Live Gemini API with fallback to offline engine
+    // 2. Otherwise ONLINE: Call server-side RAG-powered Gemini support endpoint
     try {
+      const activeAddr = savedAddresses[0];
+      const resolvedArea =
+        orderContext?.deliveryArea || activeAddr?.area?.name || 'Kolkata';
+      const resolvedPincode = activeAddr?.area?.pincode || '';
+
       const response = await fetch(`${API_BASE_URL}/api/gemini/support-chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -333,15 +343,34 @@ export const HelpCenterChat = ({
           })),
           customerName: userProfile?.name || 'Valued Customer',
           customerEmail: userProfile?.email || '',
-          customerArea: 'Kolkata'
+          customerArea: resolvedArea,
+          pincode: resolvedPincode
         })
       });
 
+      const data = await response.json().catch(() => ({}));
+      const retrievedSources: RagSource[] = Array.isArray(data?.sources) ? data.sources : [];
+
       if (!response.ok) {
-        throw new Error('API unreachable');
+        const errorText =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : 'Unable to reach our AI assistant right now. Please try again in a moment.';
+
+        const errMessage: Message = {
+          id: `assistant-${Date.now()}`,
+          sender: 'assistant',
+          text: errorText,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          date: new Date().toISOString(),
+          isError: true,
+          sources: retrievedSources,
+          needsEscalation: true
+        };
+        setMessages((prev) => [...prev, errMessage]);
+        return;
       }
 
-      const data = await response.json();
       const lowerQuery = query.toLowerCase();
       const needsEscalation =
         Boolean(data.needsEscalation) ||
@@ -359,29 +388,22 @@ export const HelpCenterChat = ({
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         date: new Date().toISOString(),
         needsEscalation,
-        isOffline: false
+        isOffline: false,
+        sources: retrievedSources
       };
 
       setMessages((prev) => [...prev, botMessage]);
     } catch {
-      // Seamless offline fallback with high domain intelligence
-      const offlineResult: SmartChatResponse = processOfflineQuery(
-        query,
-        userProfile,
-        orders,
-        savedAddresses
-      );
-
-      const fallbackMessage: Message = {
+      const networkErrorMessage: Message = {
         id: `assistant-${Date.now()}`,
         sender: 'assistant',
-        text: offlineResult.text,
+        text: 'Network error while connecting to our AI assistant. Please check your connection or switch to Offline Mode.',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         date: new Date().toISOString(),
-        needsEscalation: offlineResult.needsEscalation,
-        isOffline: true
+        isError: true,
+        needsEscalation: true
       };
-      setMessages((prev) => [...prev, fallbackMessage]);
+      setMessages((prev) => [...prev, networkErrorMessage]);
     } finally {
       setIsLoading(false);
     }
@@ -520,6 +542,48 @@ export const HelpCenterChat = ({
                     <div className={isUser ? 'text-white' : 'text-slate-900'}>
                       {renderFormattedText(msg.text)}
                     </div>
+
+                    {/* Grounded RAG Catalog & Store Policy Sources */}
+                    {!isUser && msg.sources && msg.sources.length > 0 && (
+                      <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1.5" data-testid="rag-sources">
+                        <p className="text-[11px] font-semibold text-slate-500">
+                          Referenced from SmartRun
+                        </p>
+                        <div className="space-y-1">
+                          {msg.sources.map((src) => {
+                            const safeUrl = sanitizeSafeAppUrl(src.url);
+                            const rowInner = (
+                              <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 hover:bg-slate-100 transition-colors">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-slate-900 truncate">
+                                    {src.title}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {src.subtitle || (src.type === 'product' ? src.brand || 'Product' : 'Store guide')}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {typeof src.price === 'number' && src.price > 0 && (
+                                    <span className="text-xs font-bold text-slate-900 tabular-nums">
+                                      ₹{Math.round(src.price).toLocaleString('en-IN')}
+                                    </span>
+                                  )}
+                                  {safeUrl && <ArrowUpRight className="w-3.5 h-3.5 text-slate-400" />}
+                                </div>
+                              </div>
+                            );
+
+                            return safeUrl ? (
+                              <Link key={src.id} to={safeUrl} className="block">
+                                {rowInner}
+                              </Link>
+                            ) : (
+                              <div key={src.id}>{rowInner}</div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     {/* 3. REAL PERSON ESCALATION BUTTONS (Merged inside the bot in requested exact order) */}
                     {msg.needsEscalation && (

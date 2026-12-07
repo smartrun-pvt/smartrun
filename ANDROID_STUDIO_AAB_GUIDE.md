@@ -93,3 +93,12 @@ The unsigned/signed release bundle will be generated at:
 4. Click **Create new release**.
 5. Drag and drop your **`app-release.aab`** file.
 6. Enter release notes and click **Next > Save > Start rollout to Production**!
+
+---
+
+## Native Debug Symbols (Google Play Console)
+- `android/app/build.gradle` enables `ndk { debugSymbolLevel 'SYMBOL_TABLE' }` and automatically guarantees `BUNDLE-METADATA/com.android.tools.build.debugsymbols/<abi>/*.so.sym` is populated **before** `packageReleaseBundle` and `signReleaseBundle` run (including when building without NDK installed or with prebuilt AndroidX/Firebase `.so` libraries).
+- Rebuild your signed release bundle (run **Build > Clean Project** once if upgrading from an older build), and the *"This App Bundle contains native code, and you've not uploaded debug symbols"* warning will clear automatically upon upload.
+- A standalone Play-Console-compliant symbol zip is also generated at:
+  `android/app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip`
+

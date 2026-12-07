@@ -39,6 +39,14 @@ import {
   renderMarkdownRepresentation
 } from "./src/utils/seoHelper";
 import {
+  getRagIndexStatus,
+  invalidateRagIndex,
+  RAG_GENERATION_MODEL,
+  RagServiceError,
+  retrieveRagContext,
+  runRagAnswer
+} from "./src/server/ragEngine";
+import {
   decodeBase64UrlToUtf8,
   extractLinkedUserIdFromIndexDoc,
   extractUserMetadataPasskeys,
@@ -3519,8 +3527,9 @@ async function startServer() {
   // Clear in-memory catalog cache on demand (e.g. after admin sync)
   app.post("/api/products/cache/clear", requireAdminOrSecret, (req, res) => {
     catalogCache = null;
+    invalidateRagIndex();
     res.setHeader("Cache-Control", "no-store");
-    res.json({ success: true, message: "Server in-memory catalog cache purged." });
+    res.json({ success: true, message: "Server in-memory catalog and RAG caches purged." });
   });
 
   // Get single product by ID
@@ -8945,13 +8954,159 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
     });
   });
 
-  // Server-side AI Assistant endpoint with Google Maps Grounding for Kolkata electrical & hardware hubs
+  // =========================================================================
+  // HYBRID RAG (RETRIEVAL-AUGMENTED GENERATION) ENDPOINTS
+  // =========================================================================
+  const ragQueryBodySchema = z.object({
+    query: z.string().trim().min(1, "Query is required").max(1000),
+    history: z
+      .array(
+        z.object({
+          role: z.enum(["user", "assistant"]),
+          content: z.string().max(1000)
+        })
+      )
+      .max(12)
+      .optional(),
+    topK: z.number().int().min(1).max(12).optional(),
+    customerName: z.string().max(80).optional(),
+    customerArea: z.string().max(80).optional(),
+    pincode: z.string().max(12).optional()
+  });
+
+  // Fast semantic + lexical retrieval over live products, Kolkata pincodes & store policies
+  app.get("/api/rag/search", aiAssistantLimiter, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    try {
+      const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+      if (!q || q.length > 500) {
+        return res.status(400).json({
+          success: false,
+          error: "Query parameter 'q' is required (1-500 characters)."
+        });
+      }
+
+      const rawLimit = Number(req.query.limit ?? 6);
+      const topK = Number.isFinite(rawLimit) ? Math.max(1, Math.min(12, Math.round(rawLimit))) : 6;
+      const rawType = typeof req.query.type === "string" ? req.query.type.trim() : "";
+      const typeFilter = ["product", "policy", "delivery", "guide"].includes(rawType)
+        ? (rawType as "product" | "policy" | "delivery" | "guide")
+        : undefined;
+
+      const { products } = await getCachedCatalog();
+      const retrieval = await retrieveRagContext({
+        query: q,
+        products,
+        topK,
+        typeFilter
+      });
+
+      return res.json({
+        success: true,
+        query: q,
+        mode: retrieval.mode,
+        totalIndexedDocs: retrieval.totalIndexedDocs,
+        embeddedDocsCount: retrieval.embeddedDocsCount,
+        sources: retrieval.sources,
+        results: retrieval.chunks.map((c) => ({
+          id: c.doc.id,
+          type: c.doc.type,
+          title: c.doc.title,
+          subtitle: c.doc.subtitle,
+          brand: c.doc.brand,
+          category: c.doc.category,
+          price: c.doc.price,
+          inStock: c.doc.inStock,
+          url: c.doc.url,
+          score: c.score,
+          lexicalScore: c.lexicalScore,
+          vectorScore: c.vectorScore,
+          snippet: c.doc.content.slice(0, 240)
+        }))
+      });
+    } catch (err: any) {
+      console.error("[RAG /api/rag/search] Error:", err?.message || err);
+      return res.status(500).json({
+        success: false,
+        error: "Failed to search knowledge index."
+      });
+    }
+  });
+
+  // Full Retrieval-Augmented Generation endpoint (gemini-embedding-2 + BM25 + gemini-4-hydrogen)
+  app.post("/api/rag/query", aiAssistantLimiter, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    try {
+      const parsed = ragQueryBodySchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({
+          success: false,
+          error: parsed.error.issues[0]?.message || "Invalid RAG query payload."
+        });
+      }
+
+      const { products } = await getCachedCatalog();
+      const result = await runRagAnswer({
+        query: parsed.data.query,
+        history: parsed.data.history,
+        products,
+        customerName: parsed.data.customerName,
+        customerArea: parsed.data.customerArea,
+        pincode: parsed.data.pincode,
+        topK: parsed.data.topK
+      });
+
+      return res.json({
+        success: true,
+        answer: result.answer,
+        sources: result.sources,
+        retrievedCount: result.retrievedCount,
+        mode: result.mode,
+        model: result.model,
+        needsEscalation: result.needsEscalation
+      });
+    } catch (err: any) {
+      if (err instanceof RagServiceError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+          sources: err.sources
+        });
+      }
+      console.error("[RAG /api/rag/query] Error:", err?.message || err);
+      return res.status(502).json({
+        success: false,
+        error: "Unable to complete RAG request right now."
+      });
+    }
+  });
+
+  // Admin endpoint to purge and inspect RAG index state
+  app.post("/api/rag/reindex", requireAdminOrSecret, (req, res) => {
+    catalogCache = null;
+    invalidateRagIndex();
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      message: "RAG knowledge & embedding index cleared; it will refresh on next query.",
+      status: getRagIndexStatus()
+    });
+  });
+
+  // Server-side AI Assistant endpoint with Hybrid RAG + Google Maps Grounding for Kolkata hubs
   app.post("/api/ai-assistant", aiAssistantLimiter, async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
-      const { prompt, userArea, pincode } = req.body;
-      const apiKey = process.env.GEMINI_API_KEY?.trim();
+      const rawPrompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim().slice(0, 1000) : "";
+      const userArea = typeof req.body?.userArea === "string" ? req.body.userArea.trim().slice(0, 80) : "Kolkata";
+      const pincode = typeof req.body?.pincode === "string" ? req.body.pincode.trim().slice(0, 12) : "700039";
 
+      if (!rawPrompt) {
+        return res.status(400).json({ error: "Prompt is required." });
+      }
+
+      const apiKey = process.env.GEMINI_API_KEY?.trim();
       const defaultMapsSources = [
         {
           uri: "https://share.google/EWHvo68Oi2DsChWWV",
@@ -8959,100 +9114,95 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
         }
       ];
 
-      const fallbackText = `Electrical Recommendation for ${userArea || 'Kolkata'} (PIN: ${pincode || '700039'}):
-• Lighting & Fan circuits: 1.5 sq mm Polycab FR-LSH Copper Wire (10A MCB).
-• Air Conditioners (up to 1.5 Ton) & Geysers: 2.5 sq mm Havells HRFR Wire + 16A/20A MCB.
-• Main Distribution: 4.0 sq mm pure copper wire + 32A DP Isolator.
-• Heavy loads: 6.0 sq mm for entire home mains.
-Express delivery is available across Kolkata within ~60 minutes!`;
+      const { products } = await getCachedCatalog();
+      const retrieval = await retrieveRagContext({
+        query: `${rawPrompt} ${userArea} ${pincode}`.trim(),
+        products,
+        topK: 5,
+        apiKey
+      });
 
       if (!isValidGeminiApiKey(apiKey)) {
-        return res.json({
-          text: fallbackText,
-          mapsSources: defaultMapsSources
+        return res.status(503).json({
+          error: "Gemini API key is not configured on the server.",
+          mapsSources: defaultMapsSources,
+          ragSources: retrieval.sources
         });
       }
 
-      try {
-        const ai = new GoogleGenAI({
-          apiKey: apiKey!,
-          httpOptions: {
-            headers: {
-              'User-Agent': 'aistudio-build'
-            }
+      const ai = new GoogleGenAI({
+        apiKey: apiKey!,
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build"
           }
-        });
+        }
+      });
 
-        const systemPrompt = `You are the expert Electrical Engineer, Construction Estimator & Store Advisor for SmartRun in Kolkata, India.
-Customer is located in ${userArea || 'Kolkata Metropolitan Area'} (PIN: ${pincode || '700039'}).
-Provide concise, practical electrical advice (wire gauges, MCB ratings, CESC/WBSEDCL standards, conduit sizing, cement and TMT recommendations) and reference Kolkata locations like Kasba, Nator Park, Salt Lake Sector V, New Town, Park Street, or Gariahat where relevant.`;
+      const systemPrompt = `You are the expert Electrical Engineer, Construction Estimator & Store Advisor for SmartRun in Kolkata, India.
+Customer is located in ${userArea || "Kolkata Metropolitan Area"} (PIN: ${pincode || "700039"}).
+Ground any product names, brands, and prices strictly in the <retrieved_knowledge> block below — never invent prices or stock.
+Provide concise, practical electrical advice (wire gauges, MCB ratings, CESC/WBSEDCL standards, conduit sizing, cement and TMT recommendations) and reference Kolkata locations like Kasba, Salt Lake Sector V, New Town, Park Street, or Gariahat where relevant.`;
 
-        // Call Gemini 2.5 Flash with Google Maps tool
-        const response = await ai.models.generateContent({
-          model: "gemini-2.5-flash",
-          contents: `${systemPrompt}\n\nCustomer question: ${prompt}`,
-          config: {
-            tools: [{ googleMaps: {} }],
-            toolConfig: {
-              retrievalConfig: {
-                latLng: {
-                  latitude: 22.5145, // Kasba Kolkata coordinates
-                  longitude: 88.3882
-                }
+      const response = await ai.models.generateContent({
+        model: RAG_GENERATION_MODEL,
+        contents: `${retrieval.contextXml}\n\nCustomer question: ${rawPrompt}`,
+        config: {
+          systemInstruction: systemPrompt,
+          tools: [{ googleMaps: {} }],
+          toolConfig: {
+            retrievalConfig: {
+              latLng: {
+                latitude: 22.5145, // Kasba Kolkata coordinates
+                longitude: 88.3882
               }
             }
           }
-        });
-
-        const responseText = response.text || fallbackText;
-        
-        // Extract Google Maps grounding sources
-        const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-        const mapsSources: Array<{ uri: string; title?: string }> = [];
-
-        for (const chunk of groundingChunks as Array<{ maps?: { uri?: string; title?: string }; web?: { uri?: string; title?: string } }>) {
-          if (chunk.maps?.uri) {
-            mapsSources.push({
-              uri: chunk.maps.uri,
-              title: chunk.maps.title || "View on Google Maps"
-            });
-          } else if (chunk.web?.uri) {
-            mapsSources.push({
-              uri: chunk.web.uri,
-              title: chunk.web.title || "Kolkata Hub Info"
-            });
-          }
         }
+      });
 
-        if (mapsSources.length === 0) {
-          mapsSources.push(...defaultMapsSources);
-        }
-
-        return res.json({
-          text: responseText,
-          mapsSources
-        });
-      } catch (apiErr: any) {
-        console.warn("AI Assistant model fallback activated:", apiErr?.message || apiErr);
-        return res.json({
-          text: fallbackText,
-          mapsSources: defaultMapsSources
+      const responseText = (response.text || "").trim();
+      if (!responseText) {
+        return res.status(502).json({
+          error: "Empty response from AI assistant.",
+          mapsSources: defaultMapsSources,
+          ragSources: retrieval.sources
         });
       }
-    } catch (err: unknown) {
-      console.warn("AI Assistant API error caught:", err);
+
+      // Extract Google Maps grounding sources
+      const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      const mapsSources: Array<{ uri: string; title?: string }> = [];
+
+      for (const chunk of groundingChunks as Array<{ maps?: { uri?: string; title?: string }; web?: { uri?: string; title?: string } }>) {
+        if (chunk.maps?.uri) {
+          mapsSources.push({
+            uri: chunk.maps.uri,
+            title: chunk.maps.title || "View on Google Maps"
+          });
+        } else if (chunk.web?.uri) {
+          mapsSources.push({
+            uri: chunk.web.uri,
+            title: chunk.web.title || "Kolkata Hub Info"
+          });
+        }
+      }
+
+      if (mapsSources.length === 0) {
+        mapsSources.push(...defaultMapsSources);
+      }
+
       return res.json({
-        text: `Electrical Recommendation for Kolkata:
-• Lighting & Fan circuits: 1.5 sq mm Polycab FR-LSH Copper Wire.
-• Air Conditioners (1.5 Ton) & Geysers: 2.5 sq mm Havells HRFR Wire + 16A/20A MCB.
-• Main Distribution: 4.0 sq mm pure copper wire + 32A DP Isolator.
-Express delivery is available across Kolkata within ~60 minutes!`,
-        mapsSources: [
-          {
-            uri: "https://share.google/EWHvo68Oi2DsChWWV",
-            title: "SmartRun Kasba Hub, Kolkata"
-          }
-        ]
+        text: responseText,
+        mapsSources,
+        ragSources: retrieval.sources,
+        ragMode: retrieval.mode
+      });
+    } catch (err: any) {
+      console.warn("AI Assistant API error:", err?.message || err);
+      const status = Number(err?.status || 502);
+      return res.status(status >= 400 && status < 600 ? status : 502).json({
+        error: "Unable to reach the AI assistant right now. Please try again shortly."
       });
     }
   });
@@ -9207,93 +9357,66 @@ Express delivery is available across Kolkata within ~60 minutes!`,
     return { text, needsEscalation };
   }
 
-  // Dedicated Gemini AI Help Center & Customer Support Desk Endpoint
+  // Dedicated RAG-Powered Gemini AI Help Center & Customer Support Desk Endpoint
   app.post("/api/gemini/support-chat", aiAssistantLimiter, async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
-      const { messages = [], customerName = "Valued Customer", customerEmail = "", customerArea = "Kolkata" } = req.body;
-      const apiKey = process.env.GEMINI_API_KEY?.trim();
-      const userLatestMessage = messages.length > 0 ? messages[messages.length - 1]?.content : "";
+      const {
+        messages = [],
+        customerName = "Valued Customer",
+        customerArea = "Kolkata",
+        pincode = ""
+      } = req.body || {};
 
-      let responseText = "";
-      let needsEscalation = false;
+      const safeMessages = Array.isArray(messages) ? messages : [];
+      const userLatestMessage =
+        safeMessages.length > 0 && typeof safeMessages[safeMessages.length - 1]?.content === "string"
+          ? safeMessages[safeMessages.length - 1].content.trim()
+          : "";
 
-      if (isValidGeminiApiKey(apiKey)) {
-        try {
-          const ai = new GoogleGenAI({
-            apiKey: apiKey!,
-            httpOptions: {
-              headers: {
-                'User-Agent': 'aistudio-build'
-              }
-            }
-          });
-
-          const systemPrompt = `You are Mayra, the friendly, expert 24/7 AI Customer Support Specialist for SmartRun Electricals & Construction Supplies (SmartRun materials pvt. ltd, Kheyadah Village, Bhagabanpur, Kolkata 700150).
-Customer Name: ${customerName || "Customer"}
-Customer Email: ${customerEmail || "Not specified"}
-Customer Area: ${customerArea || "Kolkata"}
-
-Personality & Style:
-- Speak warmly, conversationally, and naturally like a real helpful customer support representative. Avoid robotic or identical repetitive responses.
-- If the customer compliments you, expresses gratitude ("thank you", "nice answer", "great"), respond with genuine warmth (e.g. "So nice to hear that you liked the answer, ${customerName}! 😊", "Always my pleasure to help!").
-- If the customer says hello or greets you, vary your greeting naturally (e.g. "How can I help you today?", "Great to hear from you!", "What can I get sorted for your electrical project?").
-
-Knowledge Base & Service Details:
-1. 60-Minute Express Delivery: Shipped directly across Kolkata (Kasba, Nator Park, Salt Lake, New Town, Gariahat, Ballygunge, Park Street, Ruby, Jadavpur, Behala, Howrah, etc.) from Kasba central warehouse.
-2. Brands in Stock: Polycab, Havells, Anchor by Panasonic, Finolex, Schneider, Legrand, Philips, UltraTech Cement, Tata Tiscon 550D TMT. 100% genuine with ISI marks & GST invoices.
-3. Wire sizing guidance: 1.5 sq mm for lighting/fans (10A MCB), 2.5 sq mm for ACs/geysers/kitchen sockets (16A/20A MCB), 4.0 sq mm for mains & heavy loads (25A/32A MCB), 6.0 sq mm for full-home mains.
-4. Electrician Booking: Verified licensed electricians available for on-site wiring, MCB troubleshooting, and lighting installations.
-5. Invoicing: GST invoices generated with registered GSTIN on all orders for input tax credit.
-6. Returns: 7-day return/exchange on factory-sealed items and intact uncut wire coils.
-7. Escalation Policy:
-   - If the customer asks to speak to a real person, call, or talk to human support, warmly let them know they can connect directly with our human team via: 1. WhatsApp (+91 87774 00280), 2. Email (team@smartrun.in), and 3. Support Helpline (+91 90071 68561).
-   - Format responses cleanly with bold bullet points or short paragraphs for great mobile readability. Avoid verbose fluff.`;
-
-          const response = await ai.models.generateContent({
-            model: "gemini-2.5-flash",
-            contents: [`${systemPrompt}\n\nUser Question: ${userLatestMessage}`],
-          });
-
-          responseText = response.text || "";
-        } catch (apiErr: any) {
-          console.warn("Support chat AI model unavailable or key invalid, using Mayra knowledge engine:", apiErr?.message || apiErr);
-        }
+      if (!userLatestMessage) {
+        return res.status(400).json({
+          error: "Message content is required."
+        });
       }
 
-      if (!responseText) {
-        const smart = getMayraSmartResponse(userLatestMessage, customerName);
-        responseText = smart.text;
-        needsEscalation = smart.needsEscalation;
-      } else {
-        const lowerResp = responseText.toLowerCase();
-        const lowerReq = (userLatestMessage || "").toLowerCase();
-        needsEscalation =
-          lowerResp.includes("dialer") ||
-          lowerResp.includes("contractor desk") ||
-          lowerResp.includes("human") ||
-          lowerResp.includes("escalate") ||
-          lowerResp.includes("team@smartrun.in") ||
-          lowerResp.includes("whatsapp") ||
-          lowerReq.includes("human") ||
-          lowerReq.includes("real person") ||
-          lowerReq.includes("call") ||
-          lowerReq.includes("agent") ||
-          lowerReq.includes("representative") ||
-          lowerReq.includes("operator") ||
-          lowerReq.includes("speak to");
-      }
+      const priorHistory = safeMessages
+        .slice(0, -1)
+        .filter((m: any) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+        .map((m: any) => ({
+          role: m.role as "user" | "assistant",
+          content: m.content
+        }));
 
-      return res.json({
-        text: responseText,
-        needsEscalation
+      const { products } = await getCachedCatalog();
+      const ragResult = await runRagAnswer({
+        query: userLatestMessage,
+        history: priorHistory,
+        products,
+        customerName: typeof customerName === "string" ? customerName : "Valued Customer",
+        customerArea: typeof customerArea === "string" ? customerArea : "Kolkata",
+        pincode: typeof pincode === "string" ? pincode : ""
       });
-    } catch (err: unknown) {
-      console.warn("Support Chat handled error:", err);
-      const fallback = getMayraSmartResponse(req.body?.messages?.[req.body?.messages?.length - 1]?.content || "", req.body?.customerName);
+
       return res.json({
-        text: fallback.text,
-        needsEscalation: fallback.needsEscalation
+        text: ragResult.answer,
+        sources: ragResult.sources,
+        mode: ragResult.mode,
+        model: ragResult.model,
+        retrievedCount: ragResult.retrievedCount,
+        needsEscalation: ragResult.needsEscalation
+      });
+    } catch (err: any) {
+      if (err instanceof RagServiceError) {
+        return res.status(err.statusCode).json({
+          error: err.message,
+          code: err.code,
+          sources: err.sources
+        });
+      }
+      console.warn("Support Chat RAG error:", err?.message || err);
+      return res.status(502).json({
+        error: "Unable to reach our AI support assistant right now. Please try again in a moment."
       });
     }
   });

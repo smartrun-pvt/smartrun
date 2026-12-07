@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback, startTransition, Suspense } from 'react';
 import { flushSync } from 'react-dom';
-import { Routes, Route, useNavigate, useLocation, Navigate } from 'react-router-dom';
+import { Routes, Route, useNavigate, useLocation, useNavigationType, Navigate } from 'react-router-dom';
 import { MotionConfig } from 'motion/react';
 import { Product, CartItem, KolkataArea, SavedAddress, Order, WiringServiceBooking, UserProfile } from './types';
 import { KOLKATA_AREAS, getKolkataAreaByPincode, isKolkataServiceable } from './data/kolkataAreas';
@@ -20,6 +20,7 @@ import { SEOHead } from './components/SEOHead';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { registerRoutePrefetchers, scheduleIdlePrefetch } from './utils/routePrefetch';
 import { shouldRedirectGuestMenuToProfile } from './utils/guestMenuPolicy';
+import { hasMoreProductsReturnAnchor } from './utils/productDetailReturnScroll';
 import { durableRemoveItem } from './lib/durableStorage';
 import { NATIVE_PENDING_PHONE_OTP_STORAGE_KEY } from './utils/nativePhoneOtpResilience';
 import { clearNativePendingPhoneVerification } from './utils/otpAutofill';
@@ -1498,10 +1499,22 @@ export default function App() {
   // Users can freely browse all products, details, and cart on launch without logging in.
   // Login is only requested when saving items for later/wishlist, placing an order, or opening Profile/Orders.
 
+  const navigationType = useNavigationType();
+
   // Reset scroll strictly when navigating to a new page (pathname change), avoiding jitter when typing search queries
+  // and preserving "More Products" return scroll when navigating back (POP) from a chosen product card.
   useEffect(() => {
+    if (
+      hasMoreProductsReturnAnchor({
+        locationKey: location.key,
+        pathname: location.pathname,
+        navigationType
+      })
+    ) {
+      return;
+    }
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
-  }, [location.pathname]);
+  }, [location.pathname, location.key, navigationType]);
 
   // Record in-session route history & GA4 Page View / Referral detection on route change
   useEffect(() => {

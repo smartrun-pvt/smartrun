@@ -418,6 +418,14 @@ export async function fetchSimilarElectricalProducts(
 }
 
 /**
+ * Fetch candidate products from the cached electrical catalog for side-by-side comparison.
+ */
+export async function fetchComparisonElectricalProducts(): Promise<ElectricalProduct[]> {
+  const { products } = await fetchElectricalProducts();
+  return products;
+}
+
+/**
  * Helper to retrieve locally cached product reviews
  */
 function getLocalProductReviews(productId: string): ProductReview[] {

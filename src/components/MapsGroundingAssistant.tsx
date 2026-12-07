@@ -1,13 +1,16 @@
 import React, { useState } from 'react';
-import { Sparkles, MapPin, Send, ExternalLink, User, RefreshCw, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Sparkles, MapPin, Send, ExternalLink, ArrowUpRight, User, RefreshCw, X } from 'lucide-react';
 import { KolkataArea } from '../types';
 import { API_BASE_URL } from '../lib/apiBase';
 import { useBottomSheetDismiss } from '../hooks/useBottomSheetDismiss';
+import { sanitizeSafeAppUrl, type RagSource } from '../utils/ragCore';
 
 interface Message {
   role: 'user' | 'assistant';
   content: string;
   mapsSources?: Array<{ uri: string; title?: string }>;
+  ragSources?: RagSource[];
 }
 
 interface MapsGroundingAssistantProps {
@@ -45,10 +48,14 @@ export const MapsGroundingAssistant = ({
     setInput('');
     setIsLoading(true);
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
+
     try {
       const res = await fetch(`${API_BASE_URL}/api/ai-assistant`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           prompt: query,
           userArea: currentArea.name,
@@ -56,47 +63,47 @@ export const MapsGroundingAssistant = ({
         })
       });
 
+      const data = await res.json().catch(() => ({}));
+
       if (!res.ok) {
-        throw new Error('AI Assistant server error');
+        const errMsg =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : 'The SmartRun AI assistant is temporarily unavailable. Please try again shortly.';
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: 'assistant',
+            content: errMsg,
+            mapsSources: Array.isArray(data?.mapsSources) ? data.mapsSources : [],
+            ragSources: Array.isArray(data?.ragSources) ? data.ragSources : []
+          }
+        ]);
+        return;
       }
 
-      const data = await res.json();
       setMessages((prev) => [
         ...prev,
         {
           role: 'assistant',
           content: data.text || 'Here is the electrical guidance for Kolkata.',
-          mapsSources: data.mapsSources || []
+          mapsSources: Array.isArray(data.mapsSources) ? data.mapsSources : [],
+          ragSources: Array.isArray(data.ragSources) ? data.ragSources : []
         }
       ]);
-    } catch (err) {
-      console.warn('Fallback assistant answer', err);
-      // Helpful fallback electrical guidance
-      let fallbackText = `For ${currentArea.name} (${currentArea.pincode}):
-• Lighting circuits: Use 1.5 sq mm Polycab/Havells FR-LSH wire with 10A C-Curve MCB.
-• Power & Air Conditioners: Use 2.5 sq mm wire with 16A/20A MCB.
-• Main Meter to Distribution Board: Use 4.0 sq mm or 6.0 sq mm wire with 32A DP Isolator.
-• SmartRun Kasba Hub has fast local dispatch ready for these materials!`;
-
-      if (query.toLowerCase().includes('ac') || query.toLowerCase().includes('air conditioner')) {
-        fallbackText = `For a 1.5 Ton Inverter AC in Kolkata:
-1. Recommended Wire: 2.5 sq mm pure copper (Havells LifeLine HRFR or Polycab FR-LSH).
-2. Breaker: 16A or 20A C-Curve MCB (like Havells Euroload).
-3. Socket: 16A 3-pin shuttered modular socket (Legrand Arteor / Schneider AvatarOn).
-All items are in stock for fast delivery (1–7 Days) to ${currentArea.name}!`;
-      }
-
+    } catch (err: any) {
+      const isTimeout = err?.name === 'AbortError';
       setMessages((prev) => [
         ...prev,
         {
           role: 'assistant',
-          content: fallbackText,
-          mapsSources: [
-            { uri: 'https://share.google/EWHvo68Oi2DsChWWV', title: 'SmartRun (Kasba Hub), Kolkata' }
-          ]
+          content: isTimeout
+            ? 'The request took too long to respond. Please check your connection and try again.'
+            : 'Could not reach the SmartRun AI assistant right now. Please try again in a moment.'
         }
       ]);
     } finally {
+      clearTimeout(timeoutId);
       setIsLoading(false);
     }
   };
@@ -182,6 +189,40 @@ All items are in stock for fast delivery (1–7 Days) to ${currentArea.name}!`;
                 }`}
               >
                 <div className="whitespace-pre-line">{msg.content}</div>
+
+                {/* Grounded SmartRun Catalog & Policy RAG Sources */}
+                {msg.ragSources && msg.ragSources.length > 0 && (
+                  <div className="mt-2.5 pt-2 border-t border-slate-100 space-y-1">
+                    <div className="text-[10px] font-semibold text-slate-500">
+                      Referenced from SmartRun
+                    </div>
+                    {msg.ragSources.map((src) => {
+                      const safeUrl = sanitizeSafeAppUrl(src.url);
+                      const content = (
+                        <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 transition-colors">
+                          <span className="text-[11px] font-semibold text-slate-900 truncate">
+                            {src.title}
+                          </span>
+                          <span className="flex items-center gap-1 shrink-0">
+                            {typeof src.price === 'number' && src.price > 0 && (
+                              <span className="text-[11px] font-bold text-slate-900 tabular-nums">
+                                ₹{Math.round(src.price).toLocaleString('en-IN')}
+                              </span>
+                            )}
+                            {safeUrl && <ArrowUpRight className="w-3 h-3 text-slate-400" />}
+                          </span>
+                        </div>
+                      );
+                      return safeUrl ? (
+                        <Link key={src.id} to={safeUrl} onClick={onClose} className="block">
+                          {content}
+                        </Link>
+                      ) : (
+                        <div key={src.id}>{content}</div>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Google Maps Grounding Link Sources if provided */}
                 {msg.mapsSources && msg.mapsSources.length > 0 && (

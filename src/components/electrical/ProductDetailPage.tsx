@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
+import { useParams, useNavigate, useLocation, useNavigationType, Link, useSearchParams } from 'react-router-dom';
 import {
   Star,
   Zap,
@@ -27,6 +27,7 @@ import { ElectricalProduct, ProductReview } from '../../types/electrical';
 import {
   fetchElectricalProductById,
   fetchSimilarElectricalProducts,
+  fetchComparisonElectricalProducts,
   fetchProductReviews,
   submitProductReview,
   fetchProductFaqs
@@ -58,6 +59,15 @@ import { FullscreenImageViewer } from '../FullscreenImageViewer';
 import { useEdgeSwipeBack } from '../../hooks/useEdgeSwipeBack';
 import { formatProductSpecifications, getFlattenedSpecifications } from '../../utils/productSpecifications';
 import { NEUTRAL_PRODUCT_PLACEHOLDER } from '../../data/productColorImages';
+import {
+  saveMoreProductsReturnAnchor,
+  peekMoreProductsReturnAnchor,
+  consumeMoreProductsReturnAnchor,
+  computeMoreProductsScrollTop,
+  type MoreProductsReturnAnchor
+} from '../../utils/productDetailReturnScroll';
+import { buildProductComparisonColumns } from '../../utils/productComparison';
+import { ProductComparisonTable } from './ProductComparisonTable';
 
 interface ProductDetailPageProps {
   onAddToCart: (product: Product) => void;
@@ -80,11 +90,14 @@ export const ProductDetailPage = ({
 }: ProductDetailPageProps) => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
+  const navigationType = useNavigationType();
   const [searchParams] = useSearchParams();
   const urlColorParam = searchParams.get('color');
 
   const [product, setProduct] = useState<ElectricalProduct | null>(null);
   const [similarProducts, setSimilarProducts] = useState<ElectricalProduct[]>([]);
+  const [comparisonCatalog, setComparisonCatalog] = useState<ElectricalProduct[]>([]);
   const [reviews, setReviews] = useState<ProductReview[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
@@ -105,7 +118,9 @@ export const ProductDetailPage = ({
 
   const thumbnailContainerRef = useRef<HTMLDivElement>(null);
   const photoSectionRef = useRef<HTMLDivElement>(null);
+  const moreProductsSectionRef = useRef<HTMLDivElement>(null);
   const colorAutoScrollCountRef = useRef(0);
+  const pendingMoreProductsReturnRef = useRef<MoreProductsReturnAnchor | null>(null);
 
   const scrollThumbnails = (direction: 'prev' | 'next') => {
     if (!thumbnailContainerRef.current) return;
@@ -213,8 +228,22 @@ export const ProductDetailPage = ({
     if (!id) return;
     let isMounted = true;
     setLoading(true);
+    setSimilarProducts([]);
     colorAutoScrollCountRef.current = 0;
-    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+
+    // Check if returning via Back from a product opened inside this page's "More Products" section.
+    // Peek (do not delete yet) so parent App.tsx's route scroll-reset effect in the same commit
+    // also sees the anchor and does not override scroll back to top.
+    const returnAnchor = peekMoreProductsReturnAnchor({
+      locationKey: location.key,
+      productId: id,
+      navigationType
+    });
+    pendingMoreProductsReturnRef.current = returnAnchor;
+
+    if (!returnAnchor) {
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    }
 
     fetchElectricalProductById(id)
       .then((data) => {
@@ -241,6 +270,13 @@ export const ProductDetailPage = ({
             })
             .catch(console.warn);
 
+          // Fetch catalog products for side-by-side brand comparison
+          fetchComparisonElectricalProducts()
+            .then((allProducts) => {
+              if (isMounted) setComparisonCatalog(allProducts);
+            })
+            .catch(console.warn);
+
           // Fetch reviews
           fetchProductReviews(data.id)
             .then((revs) => {
@@ -257,7 +293,86 @@ export const ProductDetailPage = ({
     return () => {
       isMounted = false;
     };
-  }, [id]);
+  }, [id, location.key, navigationType]);
+
+  // Restore scroll directly to the "More Products" section when returning from a chosen product card
+  useEffect(() => {
+    const anchor = pendingMoreProductsReturnRef.current;
+    if (!anchor || loading || !product || String(product.id) !== String(anchor.productId)) {
+      return;
+    }
+
+    const finalizeAnchor = () => {
+      pendingMoreProductsReturnRef.current = null;
+      consumeMoreProductsReturnAnchor({
+        locationKey: anchor.locationKey,
+        productId: anchor.productId,
+        navigationType: 'POP'
+      });
+    };
+
+    if (similarProducts.length === 0 || !moreProductsSectionRef.current) {
+      // Fallback if similar products take too long or return empty: restore saved scrollY once and consume
+      const fallbackTimer = window.setTimeout(() => {
+        if (!pendingMoreProductsReturnRef.current) return;
+        if (anchor.scrollY > 0) {
+          window.scrollTo({ top: anchor.scrollY, left: 0, behavior: 'instant' });
+        }
+        finalizeAnchor();
+      }, 1200);
+      return () => {
+        window.clearTimeout(fallbackTimer);
+      };
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+
+    const alignToMoreProducts = () => {
+      if (cancelled || !moreProductsSectionRef.current) return;
+      const stickyHeaderEl = document.querySelector('header');
+      const headerHeight = stickyHeaderEl ? stickyHeaderEl.getBoundingClientRect().height : 64;
+      const rect = moreProductsSectionRef.current.getBoundingClientRect();
+      const targetY = computeMoreProductsScrollTop({
+        sectionTopViewport: rect.top,
+        currentScrollY: window.scrollY,
+        headerHeight,
+        paddingTop: 12
+      });
+      window.scrollTo({ top: targetY, left: 0, behavior: 'instant' });
+    };
+
+    const stopFollowingUserScroll = () => {
+      cancelled = true;
+      finalizeAnchor();
+    };
+
+    window.addEventListener('wheel', stopFollowingUserScroll, { passive: true, once: true });
+    window.addEventListener('touchstart', stopFollowingUserScroll, { passive: true, once: true });
+    window.addEventListener('pointerdown', stopFollowingUserScroll, { passive: true, once: true });
+
+    // Align immediately after paint and once more after async FAQ/reviews and 300ms header collapse settle
+    rafId = window.requestAnimationFrame(() => {
+      alignToMoreProducts();
+      window.requestAnimationFrame(() => {
+        alignToMoreProducts();
+      });
+    });
+
+    const settleTimer = window.setTimeout(() => {
+      alignToMoreProducts();
+      finalizeAnchor();
+    }, 400);
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+      window.removeEventListener('wheel', stopFollowingUserScroll);
+      window.removeEventListener('touchstart', stopFollowingUserScroll);
+      window.removeEventListener('pointerdown', stopFollowingUserScroll);
+    };
+  }, [loading, product, similarProducts.length, faqs.length, reviews.length]);
 
   const isWire = product ? isWireProduct(product) : false;
   const isPipe = product ? isPipeProduct(product) : false;
@@ -345,6 +460,18 @@ export const ProductDetailPage = ({
 
     return baseImages.length > 0 ? baseImages : [NEUTRAL_PRODUCT_PLACEHOLDER];
   }, [product, activeColorOption, colorOptions, selectedWireColor]);
+
+  const comparisonColumns = useMemo(() => {
+    if (!product || comparisonCatalog.length === 0) return [];
+    return buildProductComparisonColumns({
+      currentProduct: product,
+      catalog: comparisonCatalog,
+      effectivePrice,
+      effectiveMrp,
+      effectiveImageUrl: effectiveImageUrls[0],
+      maxPeers: 6
+    });
+  }, [product, comparisonCatalog, effectivePrice, effectiveMrp, effectiveImageUrls]);
 
   // Amazon-style side preview gallery items:
   // Combines active color photos + other available color variant preview thumbnails + product views
@@ -1707,13 +1834,17 @@ export const ProductDetailPage = ({
         </div>
 
         {/* ========================================================================= */}
-        {/* SIMILAR PRODUCTS CAROUSEL / ROW */}
+        {/* MORE PRODUCTS CAROUSEL / ROW */}
         {/* ========================================================================= */}
         {similarProducts.length > 0 && (
-          <div className="mt-12 pt-8 border-t border-slate-200 space-y-4">
+          <div
+            ref={moreProductsSectionRef}
+            id="more-products-section"
+            className="mt-12 pt-8 border-t border-slate-200 space-y-4"
+          >
             <div className="flex items-center justify-between">
               <h2 className="text-base font-black text-slate-900">
-                Similar Products in {product.subcategory}
+                More Products
               </h2>
               <Link
                 to={`/electrical?subcategory=${encodeURIComponent(product.subcategory)}`}
@@ -1728,6 +1859,13 @@ export const ProductDetailPage = ({
                 <Link
                   key={sp.id}
                   to={`/electrical/product/${sp.id}`}
+                  onClick={() => {
+                    saveMoreProductsReturnAnchor({
+                      locationKey: location.key,
+                      productId: String(product.id),
+                      scrollY: typeof window !== 'undefined' ? window.scrollY : 0
+                    });
+                  }}
                   className="group bg-white rounded-lg border border-slate-200 p-3 hover:shadow-md transition-all flex flex-col justify-between"
                 >
                   <div className="aspect-square bg-slate-50 rounded-md p-2 mb-2 flex items-center justify-center overflow-hidden relative">
@@ -1758,6 +1896,8 @@ export const ProductDetailPage = ({
             </div>
           </div>
         )}
+
+        <ProductComparisonTable columns={comparisonColumns} />
       </div>
 
       {/* ========================================================================= */}
