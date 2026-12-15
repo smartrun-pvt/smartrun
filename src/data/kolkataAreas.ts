@@ -59,7 +59,7 @@ export function checkKolkataDeliveryService(pincode: string): {
 
   if (serviceable) {
     const areaName = matchedArea ? matchedArea.name : 'Kolkata Metropolitan Area';
-    const hub = matchedArea ? matchedArea.hub : 'Giriraj Power Kasba Kolkata Warehouse Hub';
+    const hub = matchedArea ? matchedArea.hub : 'SmartRUN Kasba Central Dispatch Hub';
     const deliveryMins = matchedArea ? matchedArea.deliveryMinutes : 60;
     return {
       isServiceable: true,

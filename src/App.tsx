@@ -75,6 +75,7 @@ const SmartRunAppPage = lazyWithRetry(() => import('./components/SmartRunAppPage
 const DeliveryAreasPage = lazyWithRetry(() => import('./components/DeliveryAreasPage').then((m) => ({ default: m.DeliveryAreasPage })));
 const ContactSupportPage = lazyWithRetry(() => import('./components/ContactSupportPage').then((m) => ({ default: m.ContactSupportPage })));
 const AdminAuditLogsPage = lazyWithRetry(() => import('./components/AdminAuditLogsPage').then((m) => ({ default: m.AdminAuditLogsPage })));
+const NotFoundPage = lazyWithRetry(() => import('./components/NotFoundPage').then((m) => ({ default: m.NotFoundPage })));
 
 import { supabase } from './lib/supabaseClient';
 import {
@@ -2573,11 +2574,18 @@ export default function App() {
             }
           />
 
+          {/* Canonical Parent Path Alias Redirects */}
+          <Route path="/electrical-materials" element={<Navigate to="/electrical" replace />} />
+          <Route path="/electricals" element={<Navigate to="/electrical" replace />} />
+          <Route path="/construction-materials" element={<Navigate to="/construction" replace />} />
+          <Route path="/constructionn" element={<Navigate to="/construction" replace />} />
+          <Route path="/kolkata-delivery" element={<Navigate to="/delivery-areas" replace />} />
+
           {/* READ-ONLY ADMIN AUDIT LOGS */}
           <Route path="/admin/audit-logs" element={<AdminAuditLogsPage />} />
 
-          {/* Wildcard Fallback */}
-          <Route path="*" element={<Navigate to="/" replace />} />
+          {/* Dedicated 404 Page (Eliminates Soft 404 redirect to /) */}
+          <Route path="*" element={<NotFoundPage />} />
         </Routes>
         </Suspense>
       </main>

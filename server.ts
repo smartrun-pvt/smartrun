@@ -39,6 +39,12 @@ import {
   renderMarkdownRepresentation
 } from "./src/utils/seoHelper";
 import {
+  evaluateAliasRedirect,
+  evaluateHostSeoPolicy,
+  isKnownAppRoute,
+  isPrivateNoIndexRoute
+} from "./src/utils/seoRoutingPolicy";
+import {
   getRagIndexStatus,
   invalidateRagIndex,
   RAG_GENERATION_MODEL,
@@ -2407,6 +2413,47 @@ async function startServer() {
       }
       next(err);
     }
+  });
+
+  // 0b. SEO Host Canonicalization (301 apex/legacy -> www.smartrun.in), Staging X-Robots-Tag & Canonical Alias 301s
+  app.use((req, res, next) => {
+    const reqPath = req.path || "/";
+    // Skip API, health probes, well-known, and static asset extensions from HTML redirects
+    const isApiOrAsset =
+      reqPath.startsWith("/api/") ||
+      reqPath === "/healthz" ||
+      reqPath.startsWith("/.well-known/") ||
+      reqPath.startsWith("/assets/") ||
+      reqPath.startsWith("/@") ||
+      reqPath.startsWith("/src/") ||
+      reqPath.startsWith("/node_modules/") ||
+      /\.(?:js|mjs|css|png|jpe?g|webp|svg|ico|woff2?|json|xml|txt|map)$/i.test(reqPath);
+
+    const rawHost = (req.headers["x-forwarded-host"] as string) || req.headers.host || "";
+    const hostDecision = evaluateHostSeoPolicy(rawHost, req.originalUrl || req.url);
+
+    if (hostDecision.action === "noindex" && hostDecision.xRobotsTag) {
+      res.setHeader("X-Robots-Tag", hostDecision.xRobotsTag);
+    }
+
+    if (!isApiOrAsset && (req.method === "GET" || req.method === "HEAD")) {
+      if (hostDecision.action === "redirect" && hostDecision.location) {
+        return res.redirect(hostDecision.status || 301, hostDecision.location);
+      }
+
+      const queryIdx = (req.originalUrl || "").indexOf("?");
+      const rawSearch = queryIdx !== -1 ? (req.originalUrl || "").slice(queryIdx) : "";
+      const aliasDecision = evaluateAliasRedirect(reqPath, rawSearch);
+      if (aliasDecision.redirect && aliasDecision.location) {
+        return res.redirect(aliasDecision.status || 301, aliasDecision.location);
+      }
+
+      if (isPrivateNoIndexRoute(reqPath)) {
+        res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      }
+    }
+
+    next();
   });
 
   // Universal Secure CORS Middleware: Strictly enforces smartrun.in origins in production
@@ -12994,23 +13041,34 @@ Provide concise, practical electrical advice (wire gauges, MCB ratings, CESC/WBS
           const { products } = await getCachedCatalog();
           const productId = req.params.id;
           const requestedColor = typeof req.query?.color === "string" ? req.query.color : undefined;
-          const matchedProductRaw = productId && (req.path.includes('/product/') || req.path.startsWith('/product/'))
+          const isProductRoute = Boolean(productId && (req.path.includes('/product/') || req.path.startsWith('/product/')));
+          const isTechnicianRoute = Boolean(productId && req.path.startsWith('/technicians/'));
+          const matchedProductRaw = isProductRoute
             ? products.find((p) => String(p.id).toLowerCase() === String(productId).toLowerCase())
             : null;
           const matchedProduct = matchedProductRaw
             ? normalizeProductForSeo(matchedProductRaw, { selectedColor: requestedColor })
             : null;
-          const matchedTechnician = productId && req.path.startsWith('/technicians/')
+          const matchedTechnician = isTechnicianRoute
             ? (DEMO_TECHNICIANS as any[]).find((t) => String(t.id).toLowerCase() === String(productId).toLowerCase())
             : null;
+
+          const isMissingProduct = isProductRoute && products.length > 0 && !matchedProduct;
+          const isMissingTechnician = isTechnicianRoute && !matchedTechnician;
+          const isNotFound = isMissingProduct || isMissingTechnician;
+
           const feePolicy = getServerFeePolicy();
           const catalogForListing = matchedProduct ? undefined : products.slice(0, 60);
 
           res.setHeader("Vary", "Accept");
           res.setHeader("Link", '</.well-known/ard.json>; rel="ard"; type="application/json", </llms.txt>; rel="alternate"; type="text/markdown"');
 
+          if (isNotFound) {
+            res.setHeader("X-Robots-Tag", "noindex, nofollow");
+          }
+
           const acceptHeader = String(req.headers.accept || "").toLowerCase();
-          if (acceptHeader.includes("text/markdown") && !acceptHeader.includes("text/html")) {
+          if (!isNotFound && acceptHeader.includes("text/markdown") && !acceptHeader.includes("text/html")) {
             const markdownBody = renderMarkdownRepresentation(req.path, matchedProduct, matchedTechnician);
             res.setHeader("Content-Type", "text/markdown; charset=utf-8");
             res.setHeader("Cache-Control", "public, max-age=300");
@@ -13027,19 +13085,50 @@ Provide concise, practical electrical advice (wire gauges, MCB ratings, CESC/WBS
             catalogForListing,
             {
               shippingRate: feePolicy.baseDeliveryFee,
-              freeDeliveryThreshold: feePolicy.freeDeliveryThreshold
+              freeDeliveryThreshold: feePolicy.freeDeliveryThreshold,
+              noIndex: isNotFound
             }
           );
 
           res.setHeader("Content-Type", "text/html; charset=utf-8");
           applyNoStoreHeaders(res);
-          return res.status(200).send(injectedHtml);
+          return res.status(isNotFound ? 404 : 200).send(injectedHtml);
         } catch (prerenderErr) {
           console.warn("[Dev SEO Prerender] Fallback notice:", prerenderErr);
           next();
         }
       }
     );
+
+    // Return true HTTP 404 for unknown HTML routes in dev mode (eliminates Soft 404s)
+    app.use(async (req, res, next) => {
+      const reqPath = req.path || "/";
+      const isHtmlNav =
+        (req.method === "GET" || req.method === "HEAD") &&
+        !reqPath.startsWith("/api/") &&
+        !reqPath.startsWith("/@") &&
+        !reqPath.startsWith("/src/") &&
+        !reqPath.startsWith("/node_modules/") &&
+        !reqPath.startsWith("/assets/") &&
+        !/\.[a-z0-9]{1,8}$/i.test(reqPath);
+
+      if (isHtmlNav && !isKnownAppRoute(reqPath)) {
+        try {
+          const rawTemplate = fs.readFileSync(path.join(process.cwd(), "index.html"), "utf-8");
+          const devHtml = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
+          const notFoundHtml = devHtml
+            .replace(/<meta\s+name="robots"\s+content=".*?"\s*\/?>/i, '<meta name="robots" content="noindex, nofollow" />')
+            .replace(/<meta\s+name="googlebot"\s+content=".*?"\s*\/?>/i, '<meta name="googlebot" content="noindex, nofollow" />');
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("X-Robots-Tag", "noindex, nofollow");
+          applyNoStoreHeaders(res);
+          return res.status(404).send(notFoundHtml);
+        } catch {
+          return res.status(404).send("Not Found");
+        }
+      }
+      next();
+    });
 
     app.use(vite.middlewares);
   } else {
@@ -13130,23 +13219,34 @@ Provide concise, practical electrical advice (wire gauges, MCB ratings, CESC/WBS
           const { products } = await getCachedCatalog();
           const productId = req.params.id;
           const requestedColor = typeof req.query?.color === "string" ? req.query.color : undefined;
-          const matchedProductRaw = productId && (req.path.includes('/product/') || req.path.startsWith('/product/'))
+          const isProductRoute = Boolean(productId && (req.path.includes('/product/') || req.path.startsWith('/product/')));
+          const isTechnicianRoute = Boolean(productId && req.path.startsWith('/technicians/'));
+          const matchedProductRaw = isProductRoute
             ? products.find((p) => String(p.id).toLowerCase() === String(productId).toLowerCase())
             : null;
           const matchedProduct = matchedProductRaw
             ? normalizeProductForSeo(matchedProductRaw, { selectedColor: requestedColor })
             : null;
-          const matchedTechnician = productId && req.path.startsWith('/technicians/')
+          const matchedTechnician = isTechnicianRoute
             ? (DEMO_TECHNICIANS as any[]).find((t) => String(t.id).toLowerCase() === String(productId).toLowerCase())
             : null;
+
+          const isMissingProduct = isProductRoute && products.length > 0 && !matchedProduct;
+          const isMissingTechnician = isTechnicianRoute && !matchedTechnician;
+          const isNotFound = isMissingProduct || isMissingTechnician;
+
           const feePolicy = getServerFeePolicy();
           const catalogForListing = matchedProduct ? undefined : products.slice(0, 60);
 
           res.setHeader("Vary", "Accept");
           res.setHeader("Link", '</.well-known/ard.json>; rel="ard"; type="application/json", </llms.txt>; rel="alternate"; type="text/markdown"');
 
+          if (isNotFound) {
+            res.setHeader("X-Robots-Tag", "noindex, nofollow");
+          }
+
           const acceptHeader = String(req.headers.accept || "").toLowerCase();
-          if (acceptHeader.includes("text/markdown") && !acceptHeader.includes("text/html")) {
+          if (!isNotFound && acceptHeader.includes("text/markdown") && !acceptHeader.includes("text/html")) {
             const markdownBody = renderMarkdownRepresentation(req.path, matchedProduct, matchedTechnician);
             res.setHeader("Content-Type", "text/markdown; charset=utf-8");
             res.setHeader("Cache-Control", "public, max-age=300");
@@ -13162,13 +13262,14 @@ Provide concise, practical electrical advice (wire gauges, MCB ratings, CESC/WBS
             catalogForListing,
             {
               shippingRate: feePolicy.baseDeliveryFee,
-              freeDeliveryThreshold: feePolicy.freeDeliveryThreshold
+              freeDeliveryThreshold: feePolicy.freeDeliveryThreshold,
+              noIndex: isNotFound
             }
           );
 
           res.setHeader("Content-Type", "text/html; charset=utf-8");
           applyNoStoreHeaders(res);
-          return res.status(200).send(injectedHtml);
+          return res.status(isNotFound ? 404 : 200).send(injectedHtml);
         } catch (prerenderErr) {
           console.warn("[Prod SEO Prerender] Fallback notice:", prerenderErr);
           next();
@@ -13176,10 +13277,29 @@ Provide concise, practical electrical advice (wire gauges, MCB ratings, CESC/WBS
       }
     );
 
-    // 3. Fallback SPA serving with no-store header (cacheControl: false prevents sendFile overriding Cache-Control)
+    // 3. Fallback SPA serving with true HTTP 404 for unknown routes (eliminates Soft 404s)
     app.get("*", (req, res) => {
       applyNoStoreHeaders(res);
-      res.sendFile(path.join(distPath, "index.html"), { cacheControl: false });
+      const prodIndexFile = path.join(distPath, "index.html");
+      const reqPath = req.path || "/";
+      if (!isKnownAppRoute(reqPath)) {
+        res.setHeader("X-Robots-Tag", "noindex, nofollow");
+        try {
+          if (fs.existsSync(prodIndexFile)) {
+            const rawHtml = fs.readFileSync(prodIndexFile, "utf-8");
+            const notFoundHtml = rawHtml
+              .replace(/<meta\s+name="robots"\s+content=".*?"\s*\/?>/i, '<meta name="robots" content="noindex, nofollow" />')
+              .replace(/<meta\s+name="googlebot"\s+content=".*?"\s*\/?>/i, '<meta name="googlebot" content="noindex, nofollow" />');
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            return res.status(404).send(notFoundHtml);
+          }
+        } catch {}
+        return res.status(404).send("Not Found");
+      }
+      if (isPrivateNoIndexRoute(reqPath)) {
+        res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      }
+      res.sendFile(prodIndexFile, { cacheControl: false });
     });
   }
 

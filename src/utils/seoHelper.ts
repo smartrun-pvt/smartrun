@@ -24,9 +24,17 @@ export const CANONICAL_ALIAS_MAP: Record<string, string> = {
   '/contact-us': '/contact',
   '/support': '/contact',
   '/service-areas': '/delivery-areas',
+  '/kolkata-delivery': '/delivery-areas',
   '/download': '/app',
-  '/account-deletion': '/delete'
+  '/account-deletion': '/delete',
+  '/electrical-materials': '/electrical',
+  '/electricals': '/electrical',
+  '/construction-materials': '/construction',
+  '/constructionn': '/construction'
 };
+
+export const STATIC_SEO_LASTMOD = '2026-12-15';
+export const DEFAULT_OG_BANNER_URL = 'https://www.smartrun.in/og-smartrun-banner.jpg';
 
 export function normalizeCanonicalPath(reqPath: string): string {
   const raw = (reqPath || '/').split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
@@ -106,6 +114,7 @@ export interface MerchantFeedOptions {
 export interface SeoConfigOptions {
   shippingRate?: number;
   freeDeliveryThreshold?: number;
+  noIndex?: boolean;
 }
 
 export function normalizeAbsoluteHttpsUrl(url: unknown): string {
@@ -457,7 +466,7 @@ export function getRouteSeoConfig(
                 '@type': 'ListItem',
                 position: 3,
                 name: product.subCategory,
-                item: `https://www.smartrun.in/${product.category === 'construction' ? 'construction' : 'electrical'}?cat=${encodeURIComponent(product.subCategory)}`
+                item: `https://www.smartrun.in/${product.category === 'construction' ? 'construction' : 'electrical'}?subcategory=${encodeURIComponent(product.subCategory)}`
               },
               {
                 '@type': 'ListItem',
@@ -777,25 +786,22 @@ export function getRouteSeoConfig(
           }
         },
         {
-          '@type': ['Organization', 'ElectricalSupplyStore', 'HardwareStore', 'LocalBusiness'],
-          '@id': 'https://www.smartrun.in/#store',
+          '@type': 'Organization',
+          '@id': 'https://www.smartrun.in/#organization',
           name: 'SmartRUN',
           alternateName: ['Smart Run', 'SmartRUN India', 'Smart Run India', 'SmartRUN Kolkata', 'SmartRun Materials Pvt. Ltd.'],
           legalName: 'SmartRun Materials Pvt. Ltd.',
           url: 'https://www.smartrun.in/',
           logo: {
             '@type': 'ImageObject',
-            url: 'https://www.smartrun.in/SmartRun.png',
+            url: 'https://www.smartrun.in/icons/icon-512.png',
             width: 512,
             height: 512,
             caption: 'SmartRUN - Express Electrical & Construction Materials Delivery'
           },
-          image: 'https://www.smartrun.in/SmartRun.png',
+          image: DEFAULT_OG_BANNER_URL,
           telephone: '+91-8777400280',
           email: 'team@smartrun.in',
-          priceRange: '₹₹',
-          currenciesAccepted: 'INR',
-          paymentAccepted: 'Cash, UPI, Credit Card, Debit Card, Net Banking',
           address: {
             '@type': 'PostalAddress',
             streetAddress: 'Kheyadah Village, Bhagabanpur',
@@ -804,11 +810,45 @@ export function getRouteSeoConfig(
             postalCode: '700150',
             addressCountry: 'IN'
           },
+          sameAs: [
+            'https://play.google.com/store/apps/details?id=in.smartrun.app',
+            'https://wa.me/918777400280'
+          ]
+        },
+        {
+          '@type': ['ElectricalSupplyStore', 'HardwareStore', 'LocalBusiness'],
+          '@id': 'https://www.smartrun.in/#store',
+          name: 'SmartRUN Kasba Central Depot',
+          alternateName: ['Smart Run Kolkata Depot', 'SmartRUN Kolkata'],
+          legalName: 'SmartRun Materials Pvt. Ltd.',
+          parentOrganization: { '@id': 'https://www.smartrun.in/#organization' },
+          url: 'https://www.smartrun.in/',
+          logo: {
+            '@type': 'ImageObject',
+            url: 'https://www.smartrun.in/icons/icon-512.png',
+            width: 512,
+            height: 512,
+            caption: 'SmartRUN - Express Electrical & Construction Materials Delivery'
+          },
+          image: DEFAULT_OG_BANNER_URL,
+          telephone: '+91-8777400280',
+          email: 'team@smartrun.in',
+          priceRange: '₹₹',
+          currenciesAccepted: 'INR',
+          paymentAccepted: 'Cash, UPI, Credit Card, Debit Card, Net Banking',
+          address: {
+            '@type': 'PostalAddress',
+            streetAddress: 'Kasba Industrial Estate Phase 1',
+            addressLocality: 'Kolkata',
+            addressRegion: 'West Bengal',
+            postalCode: '700107',
+            addressCountry: 'IN'
+          },
           location: KASBA_DEPOT_NODE,
           geo: {
             '@type': 'GeoCoordinates',
             latitude: 22.5145,
-            longitude: 88.3882
+            longitude: 88.3934
           },
           areaServed: [
             { '@type': 'City', name: 'Kolkata' },
@@ -1032,7 +1072,7 @@ export function getRouteSeoConfig(
       keywords: 'kolkata online delivery app for construction products, construction products delivery app kolkata, cement delivery Kolkata, UltraTech cement, Tata Tiscon rebars, Dr Fixit, Smart Run, SmartRun, building materials Kolkata',
       canonical,
       ogType: 'website',
-      image: 'https://www.smartrun.in/SmartRun.png',
+      image: DEFAULT_OG_BANNER_URL,
       structuredData: {
         '@context': 'https://schema.org',
         '@graph': constGraph
@@ -1047,7 +1087,7 @@ export function getRouteSeoConfig(
       keywords: 'licensed electrician Kolkata, house wiring contractor Kolkata, emergency electrical repair, electrical wiring services, Smart Run, SmartRun, flat wiring Kolkata',
       canonical,
       ogType: 'website',
-      image: 'https://www.smartrun.in/SmartRun.png',
+      image: DEFAULT_OG_BANNER_URL,
       structuredData: {
         '@context': 'https://schema.org',
         '@graph': [
@@ -1099,7 +1139,7 @@ export function getRouteSeoConfig(
               '@type': 'OfferShippingDetails',
               shippingRate: {
                 '@type': 'MonetaryAmount',
-                value: '49',
+                value: String(Number(options?.shippingRate ?? 0)),
                 currency: 'INR'
               },
               shippingDestination: {
@@ -1159,7 +1199,7 @@ export function getRouteSeoConfig(
               applicableCountry: 'IN',
               returnPolicyCategory: 'https://schema.org/MerchantReturnFiniteReturnWindow',
               merchantReturnDays: 7,
-              returnMethod: 'https://schema.org/ReturnAtKiosk',
+              returnMethod: 'https://schema.org/ReturnByMail',
               returnFees: 'https://schema.org/FreeReturn',
               refundType: 'https://schema.org/FullRefund'
             }
@@ -1815,11 +1855,16 @@ export function injectSeoMetadata(
     result = result.replace(/<link\s+rel="canonical"\s+href=".*?"\s*\/?>/i, `<link rel="canonical" href="${escapeHtml(seo.canonical)}" />`);
   }
 
-  // 5b. Sync international & regional hreflang alternates
+  // 5b. Sync regional hreflang alternates (en-IN + x-default only; no unlocalized bn-IN/hi-IN aliases)
   result = result.replace(/<link\s+rel="alternate"\s+hreflang="en-IN"\s+href=".*?"\s*\/?>/i, `<link rel="alternate" hreflang="en-IN" href="${escapeHtml(seo.canonical)}" />`);
-  result = result.replace(/<link\s+rel="alternate"\s+hreflang="bn-IN"\s+href=".*?"\s*\/?>/i, `<link rel="alternate" hreflang="bn-IN" href="${escapeHtml(seo.canonical)}" />`);
-  result = result.replace(/<link\s+rel="alternate"\s+hreflang="hi-IN"\s+href=".*?"\s*\/?>/i, `<link rel="alternate" hreflang="hi-IN" href="${escapeHtml(seo.canonical)}" />`);
+  result = result.replace(/<link\s+rel="alternate"\s+hreflang="(?:bn-IN|hi-IN)"\s+href=".*?"\s*\/?>\s*/gi, '');
   result = result.replace(/<link\s+rel="alternate"\s+hreflang="x-default"\s+href=".*?"\s*\/?>/i, `<link rel="alternate" hreflang="x-default" href="${escapeHtml(seo.canonical)}" />`);
+
+  // 5b2. Enforce robots noindex when requested (404 / private routes)
+  if (options?.noIndex) {
+    result = result.replace(/<meta\s+name="robots"\s+content=".*?"\s*\/?>/i, '<meta name="robots" content="noindex, nofollow" />');
+    result = result.replace(/<meta\s+name="googlebot"\s+content=".*?"\s*\/?>/i, '<meta name="googlebot" content="noindex, nofollow" />');
+  }
 
   // 5c. Sync Google App Indexing deep link backlink
   const effectivePathForApp = product
@@ -1899,7 +1944,15 @@ export function generateDynamicSitemap(
   products: any[],
   technicians?: TechnicianMetaSource[]
 ): string {
-  const today = new Date().toISOString().split('T')[0];
+  const formatIsoDate = (raw: unknown): string => {
+    if (typeof raw === 'string' && raw.trim()) {
+      const parsed = new Date(raw);
+      if (!Number.isNaN(parsed.getTime())) {
+        return parsed.toISOString().split('T')[0];
+      }
+    }
+    return STATIC_SEO_LASTMOD;
+  };
 
   const staticRoutes = [
     { path: '/', priority: '1.0', changefreq: 'daily' },
@@ -1928,7 +1981,7 @@ export function generateDynamicSitemap(
   for (const route of staticRoutes) {
     xml += `  <url>\n`;
     xml += `    <loc>https://www.smartrun.in${route.path}</loc>\n`;
-    xml += `    <lastmod>${today}</lastmod>\n`;
+    xml += `    <lastmod>${STATIC_SEO_LASTMOD}</lastmod>\n`;
     xml += `    <changefreq>${route.changefreq}</changefreq>\n`;
     xml += `    <priority>${route.priority}</priority>\n`;
     xml += `  </url>\n`;
@@ -1938,7 +1991,7 @@ export function generateDynamicSitemap(
     for (const tech of technicians) {
       if (!tech || !tech.id) continue;
       const techPath = `/technicians/${tech.id}`;
-      const techPhoto = normalizeAbsoluteHttpsUrl(tech.photo) || 'https://www.smartrun.in/SmartRun.png';
+      const techPhoto = normalizeAbsoluteHttpsUrl(tech.photo) || DEFAULT_OG_BANNER_URL;
       const techName = escapeXml(tech.name);
       const techDesc = escapeXml(
         tech.about || `${tech.name} - Certified electrical specialist in Kolkata with 60-minute emergency visit.`
@@ -1946,7 +1999,7 @@ export function generateDynamicSitemap(
 
       xml += `  <url>\n`;
       xml += `    <loc>https://www.smartrun.in${techPath}</loc>\n`;
-      xml += `    <lastmod>${today}</lastmod>\n`;
+      xml += `    <lastmod>${STATIC_SEO_LASTMOD}</lastmod>\n`;
       xml += `    <changefreq>weekly</changefreq>\n`;
       xml += `    <priority>0.85</priority>\n`;
       if (techPhoto) {
@@ -1975,15 +2028,16 @@ export function generateDynamicSitemap(
         .filter(Boolean)
         .slice(0, 5);
       if (prodImages.length === 0) {
-        prodImages.push('https://www.smartrun.in/SmartRun.png');
+        prodImages.push(DEFAULT_OG_BANNER_URL);
       }
 
       const prodName = escapeXml(prod.name);
       const prodDesc = escapeXml(prod.description || `${prod.name} available at SmartRun Kolkata with 60-min express delivery.`);
+      const prodLastMod = formatIsoDate(rawProd?.updated_at || rawProd?.updatedAt || rawProd?.created_at || rawProd?.createdAt);
 
       xml += `  <url>\n`;
       xml += `    <loc>https://www.smartrun.in${prodPath}</loc>\n`;
-      xml += `    <lastmod>${today}</lastmod>\n`;
+      xml += `    <lastmod>${prodLastMod}</lastmod>\n`;
       xml += `    <changefreq>daily</changefreq>\n`;
       xml += `    <priority>0.9</priority>\n`;
       for (const imgUrl of prodImages) {

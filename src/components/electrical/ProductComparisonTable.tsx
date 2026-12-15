@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Star } from 'lucide-react';
 import { ComparisonProductColumn } from '../../utils/productComparison';
+import { getProductCategory } from '../../utils/categoryHelper';
 import { NEUTRAL_PRODUCT_PLACEHOLDER } from '../../data/productColorImages';
 
 interface ProductComparisonTableProps {
@@ -62,13 +63,15 @@ export const ProductComparisonTable: React.FC<ProductComparisonTableProps> = ({ 
                   </div>
                 );
 
+                const productDetailPath = `/${getProductCategory(col)}/product/${col.id}`;
+
                 return (
                   <td key={col.id} className={`${valueColClass} pb-1.5 align-bottom`}>
                     {col.isCurrent ? (
                       thumbContent
                     ) : (
                       <Link
-                        to={`/electrical/product/${col.id}`}
+                        to={productDetailPath}
                         className="group block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 rounded-lg"
                       >
                         {thumbContent}
@@ -84,22 +87,25 @@ export const ProductComparisonTable: React.FC<ProductComparisonTableProps> = ({ 
               <th scope="row" className={`${labelColClass} bg-slate-50 align-top`}>
                 Name
               </th>
-              {columns.map((col) => (
-                <td key={col.id} className={`${valueColClass} align-top`}>
-                  {col.isCurrent ? (
-                    <span className="text-[11px] sm:text-xs font-semibold text-slate-900 leading-snug line-clamp-2">
-                      {col.name}
-                    </span>
-                  ) : (
-                    <Link
-                      to={`/electrical/product/${col.id}`}
-                      className="text-[11px] sm:text-xs font-semibold text-slate-800 hover:text-blue-600 leading-snug line-clamp-2 transition-colors"
-                    >
-                      {col.name}
-                    </Link>
-                  )}
-                </td>
-              ))}
+              {columns.map((col) => {
+                const productDetailPath = `/${getProductCategory(col)}/product/${col.id}`;
+                return (
+                  <td key={col.id} className={`${valueColClass} align-top`}>
+                    {col.isCurrent ? (
+                      <span className="text-[11px] sm:text-xs font-semibold text-slate-900 leading-snug line-clamp-2">
+                        {col.name}
+                      </span>
+                    ) : (
+                      <Link
+                        to={productDetailPath}
+                        className="text-[11px] sm:text-xs font-semibold text-slate-800 hover:text-blue-600 leading-snug line-clamp-2 transition-colors"
+                      >
+                        {col.name}
+                      </Link>
+                    )}
+                  </td>
+                );
+              })}
             </tr>
 
             {/* Row 2: Brand */}

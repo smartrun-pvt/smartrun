@@ -936,7 +936,7 @@ export const ProductDetailPage = ({
             name: isConstructionCategory ? 'Construction Materials' : 'Electrical Goods',
             path: catalogBackRoute
           },
-          ...(product.subcategory ? [{ name: product.subcategory, path: `${catalogBackRoute}?cat=${encodeURIComponent(product.subcategory)}` }] : []),
+          ...(product.subcategory ? [{ name: product.subcategory, path: `${catalogBackRoute}?subcategory=${encodeURIComponent(product.subcategory)}` }] : []),
           { name: product.name, path: `${catalogBackRoute}/product/${product.id}` }
         ]}
           />

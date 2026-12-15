@@ -174,6 +174,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
       defaultTitle = 'Sign In / Register | SmartRun Express Electricals';
       defaultDesc = 'Sign in to your SmartRun account with mobile OTP or email to track express delivery orders, manage addresses, and access wholesale pricing.';
       defaultKeywords = 'smartrun login, smartrun sign in, electrical depot account, mobile otp login';
+      shouldNoIndex = true;
     } else if (path === '/reset-password') {
       defaultTitle = 'Reset Password | SmartRun';
       defaultDesc = 'Securely reset your password for your SmartRun customer account.';
@@ -243,7 +244,8 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
       normalizeAbsoluteHttpsUrl(productData?.image) ||
       normalizeAbsoluteHttpsUrl(productData?.images?.[0]) ||
       normalizeAbsoluteHttpsUrl(technicianData?.photo) ||
-      'https://www.smartrun.in/SmartRun.png';
+      'https://www.smartrun.in/og-smartrun-banner.jpg';
+    const isDefaultBanner = computedImage === 'https://www.smartrun.in/og-smartrun-banner.jpg';
     const baseCanonicalUrl = `https://www.smartrun.in${path === '/' ? '/' : path}`;
     const canonicalUrl =
       productData?.selectedColor
@@ -261,7 +263,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
       'name',
       'robots',
       shouldNoIndex
-        ? 'noindex, follow'
+        ? 'noindex, nofollow'
         : 'index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1'
     );
 
@@ -276,8 +278,8 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
     setOrUpdateMeta('property', 'og:description', computedDesc);
     setOrUpdateMeta('property', 'og:image', computedImage);
     setOrUpdateMeta('property', 'og:image:secure_url', computedImage);
-    setOrUpdateMeta('property', 'og:image:width', '1200');
-    setOrUpdateMeta('property', 'og:image:height', '630');
+    setOrUpdateMeta('property', 'og:image:width', isDefaultBanner ? '1376' : '1200');
+    setOrUpdateMeta('property', 'og:image:height', isDefaultBanner ? '768' : '630');
     setOrUpdateMeta('property', 'og:image:type', computedImage.toLowerCase().includes('.png') ? 'image/png' : 'image/jpeg');
     setOrUpdateMeta('property', 'og:image:alt', computedTitle);
     setOrUpdateMeta('property', 'og:locale', 'en_IN');
@@ -522,20 +524,53 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
 
       schemaGraph.push({
         '@context': 'https://schema.org',
-        '@type': ['Organization', 'ElectricalSupplyStore', 'HardwareStore', 'LocalBusiness'],
-        '@id': 'https://www.smartrun.in/#store',
+        '@type': 'Organization',
+        '@id': 'https://www.smartrun.in/#organization',
         name: 'SmartRUN',
         alternateName: ['Smart Run', 'SmartRUN India', 'Smart Run India', 'SmartRUN Kolkata', 'SmartRun Materials Pvt. Ltd.'],
         legalName: 'SmartRun Materials Pvt. Ltd.',
         url: 'https://www.smartrun.in/',
         logo: {
           '@type': 'ImageObject',
-          url: 'https://www.smartrun.in/SmartRun.png',
+          url: 'https://www.smartrun.in/icons/icon-512.png',
           width: 512,
           height: 512,
           caption: 'SmartRUN - Express Electrical & Construction Materials Delivery'
         },
-        image: 'https://www.smartrun.in/SmartRun.png',
+        image: 'https://www.smartrun.in/og-smartrun-banner.jpg',
+        telephone: '+91-8777400280',
+        email: 'team@smartrun.in',
+        address: {
+          '@type': 'PostalAddress',
+          streetAddress: 'Kheyadah Village, Bhagabanpur',
+          addressLocality: 'Kolkata',
+          addressRegion: 'West Bengal',
+          postalCode: '700150',
+          addressCountry: 'IN'
+        },
+        sameAs: [
+          'https://play.google.com/store/apps/details?id=in.smartrun.app',
+          'https://wa.me/918777400280'
+        ]
+      });
+
+      schemaGraph.push({
+        '@context': 'https://schema.org',
+        '@type': ['ElectricalSupplyStore', 'HardwareStore', 'LocalBusiness'],
+        '@id': 'https://www.smartrun.in/#store',
+        name: 'SmartRUN Kasba Central Depot',
+        alternateName: ['Smart Run Kolkata Depot', 'SmartRUN Kolkata'],
+        legalName: 'SmartRun Materials Pvt. Ltd.',
+        parentOrganization: { '@id': 'https://www.smartrun.in/#organization' },
+        url: 'https://www.smartrun.in/',
+        logo: {
+          '@type': 'ImageObject',
+          url: 'https://www.smartrun.in/icons/icon-512.png',
+          width: 512,
+          height: 512,
+          caption: 'SmartRUN - Express Electrical & Construction Materials Delivery'
+        },
+        image: 'https://www.smartrun.in/og-smartrun-banner.jpg',
         telephone: '+91-8777400280',
         email: 'team@smartrun.in',
         priceRange: '₹₹',
@@ -543,10 +578,10 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
         paymentAccepted: 'Cash, UPI, Credit Card, Debit Card, Net Banking',
         address: {
           '@type': 'PostalAddress',
-          streetAddress: 'Kheyadah Village, Bhagabanpur',
+          streetAddress: 'Kasba Industrial Estate Phase 1',
           addressLocality: 'Kolkata',
           addressRegion: 'West Bengal',
-          postalCode: '700150',
+          postalCode: '700107',
           addressCountry: 'IN'
         },
         location: {
@@ -571,7 +606,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
         geo: {
           '@type': 'GeoCoordinates',
           latitude: 22.5145,
-          longitude: 88.3882
+          longitude: 88.3934
         },
         areaServed: [
           { '@type': 'City', name: 'Kolkata' },
@@ -958,7 +993,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
           '@type': 'OfferShippingDetails',
           shippingRate: {
             '@type': 'MonetaryAmount',
-            value: '49',
+            value: '0',
             currency: 'INR'
           },
           shippingDestination: {
@@ -998,7 +1033,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
           applicableCountry: 'IN',
           returnPolicyCategory: 'https://schema.org/MerchantReturnFiniteReturnWindow',
           merchantReturnDays: 7,
-          returnMethod: 'https://schema.org/ReturnAtKiosk',
+          returnMethod: 'https://schema.org/ReturnByMail',
           returnFees: 'https://schema.org/FreeReturn',
           refundType: 'https://schema.org/FullRefund'
         }

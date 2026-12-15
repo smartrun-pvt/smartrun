@@ -889,7 +889,15 @@ export const HomePage = React.memo(({
         {/* =====================================================================
             ROW 2: PRODUCTS CATEGORY (Compact Grid - 6 Per Row, Centered Last Row)
             ===================================================================== */}
-        <section id="row-2-categories" className="pt-0">
+        <section id="row-2-categories" className="pt-0 space-y-3 sm:space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 px-0.5">
+            <h1 className="text-base sm:text-xl font-black text-slate-900 tracking-tight">
+              Electrical &amp; Construction Materials Delivery in Kolkata &amp; Howrah
+            </h1>
+            <p className="text-[11px] sm:text-xs font-medium text-slate-500">
+              Genuine OEM brands · GST invoice · Express Kasba depot dispatch
+            </p>
+          </div>
           {/* 6-Column Category Grid - Compact & Centered */}
           <div className="flex flex-wrap justify-center gap-2 sm:gap-3">
             {REFERENCE_CATEGORIES.map((cat) => {
@@ -1186,15 +1194,15 @@ export const HomePage = React.memo(({
             </div>
 
             <div className="relative z-10 pt-1 w-full flex justify-end">
-              <button
-                onClick={() => navigate('/technicians')}
+              <Link
+                to="/technicians"
                 className="group/btn relative overflow-hidden inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-gradient-to-b from-white/28 via-emerald-300/18 to-sky-400/14 hover:from-white/36 hover:via-emerald-300/26 hover:to-sky-400/22 text-white font-bold font-sf-pro text-xs backdrop-blur-xl backdrop-saturate-150 border border-white/45 hover:border-white/70 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.68),inset_0_-2px_6px_rgba(16,185,129,0.18),0_8px_24px_rgba(0,0,0,0.28)] hover:shadow-[inset_0_1.5px_1.5px_rgba(255,255,255,0.82),inset_0_-2px_8px_rgba(56,189,248,0.28),0_10px_28px_rgba(16,185,129,0.24)] transition-all duration-300 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
               >
                 <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-[50%] bg-gradient-to-b from-white/48 via-white/14 to-transparent rounded-t-2xl" />
                 <span aria-hidden="true" className="pointer-events-none absolute inset-x-3 bottom-0 h-[28%] bg-gradient-to-t from-emerald-300/30 via-sky-300/12 to-transparent rounded-b-2xl" />
                 <span className="relative z-10 drop-shadow-[0_1px_1px_rgba(0,0,0,0.3)]">Book Certified Electrician</span>
                 <ChevronRight className="w-3.5 h-3.5 relative z-10 text-white/95 transition-transform duration-200 group-hover/btn:translate-x-0.5 drop-shadow-[0_1px_1px_rgba(0,0,0,0.3)]" />
-              </button>
+              </Link>
             </div>
           </div>
         </section>
