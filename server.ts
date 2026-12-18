@@ -1481,32 +1481,7 @@ interface ReceivedEmailRecord {
   };
 }
 
-let receivedEmailsStore: ReceivedEmailRecord[] = [
-  {
-    id: "inbound-sample-1",
-    from: "subhojit.contractor@gmail.com",
-    fromName: "Subhojit Bannerjee (Kasba Project)",
-    to: OFFICIAL_EMAIL,
-    subject: "Bulk Quote Request: 200 Coils 2.5mm Polycab Wire & 50 Switch Plates",
-    text: "Hello SmartRun Team,\n\nWe have a 4-storey residential wiring project commencing at Kasba Bosepukur. Need best bulk rates for:\n- 200 Coils Polycab FR-LSH 2.5 sq mm\n- 100 Coils 1.5 sq mm\n- 50 Schneider Opale 8-Module plates\n\nCan you deliver via 60-min express dispatch to Kasba site? GST invoice required.\n\nRegards,\nSubhojit (+91 98301 22456)",
-    receivedAt: new Date(Date.now() - 3600000 * 2).toISOString(),
-    status: "unread",
-    category: "quote",
-    phone: "+91 98301 22456"
-  },
-  {
-    id: "inbound-sample-2",
-    from: "priya.ghosh@outlook.com",
-    fromName: "Priya Ghosh",
-    to: OFFICIAL_EMAIL,
-    subject: "Inquiry: Electrician Technician Visit for DB Box Short Circuit",
-    text: "Hi Team,\n\nOur main MCB distribution board tripped in our Salt Lake Sector 2 apartment this morning. Can a certified electrician visit today between 3 PM - 5 PM?\n\nContact: +91 98310 99881",
-    receivedAt: new Date(Date.now() - 3600000 * 5).toISOString(),
-    status: "read",
-    category: "support",
-    phone: "+91 98310 99881"
-  }
-];
+let receivedEmailsStore: ReceivedEmailRecord[] = [];
 
 // ============================================================================
 // PERSISTENT SERVER STORE FOR SAVED ADDRESSES (Survives Browser Cache Clears)
@@ -7113,8 +7088,6 @@ async function startServer() {
         userScope?: string;
       };
 
-      const adminNames = ["md hassan", "md. hassan", "hassan", "mdhassan"];
-
       const cleanPhone = phone ? phone.replace(/\D/g, "").slice(-10) : "";
       const cleanEmail = email ? email.trim().toLowerCase() : "";
       const cleanUserId = userId ? String(userId).trim() : "";
@@ -8983,11 +8956,11 @@ Tone: direct, confident, objective. Output ONLY the single sentence. No quotatio
     const { from, fromName, subject, text, category } = req.body;
     const newRecord: ReceivedEmailRecord = {
       id: `inbound-test-${Date.now()}`,
-      from: from || "kolkata.builder@gmail.com",
-      fromName: fromName || "Anirban Sen (Ballygunge Project)",
+      from: from || "test@example.com",
+      fromName: fromName || "Test Sender",
       to: OFFICIAL_EMAIL,
-      subject: subject || "Urgent Delivery: 50 Amaron Modular MCBs to Ballygunge Site",
-      text: text || "Hi Team, need urgent 60-min dispatch for 50 pieces 16A C-Curve MCBs to our ongoing apartment renovation site at Ballygunge Circular Rd. Please confirm dispatch.",
+      subject: subject || "Test Inbound Inquiry",
+      text: text || "Sample simulated inbound inquiry for webhook testing.",
       receivedAt: new Date().toISOString(),
       status: "unread",
       category: category || "contractor"

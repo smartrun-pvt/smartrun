@@ -456,10 +456,7 @@ export function purgeLegacyUnscopedStorage(): void {
     ];
     legacyKeys.forEach((k) => localStorage.removeItem(k));
 
-    const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-    const adminNames = ['md hassan', 'md. hassan', 'hassan', 'mdhassan'];
-
-    // Sanitize any cached profiles and addresses that may have accidentally borrowed admin data
+    // Sanitize any cached profiles and addresses that may have accidentally borrowed depot phone data
     const keysToRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
@@ -470,19 +467,14 @@ export function purgeLegacyUnscopedStorage(): void {
             if (key.startsWith('giriraj_profile_')) {
               const p = JSON.parse(raw);
               let modified = false;
-              const pEmail = (p.email || '').trim().toLowerCase();
-              const isPAdmin = pEmail && ADMIN_EMAILS.includes(pEmail);
+              const isPAdmin = p?.role === 'admin';
 
               if (!isPAdmin) {
-                // If this non-admin profile has the admin phone, strip it immediately
+                // If this non-admin profile has the depot phone, strip it immediately
                 const rawP = (p.phone || '').replace(/\D/g, '').slice(-10);
                 if (rawP === '8777400280') {
                   p.phone = '';
                   p.phoneVerified = false;
-                  // If corrupted with admin phone, restore genuine Google name or email prefix
-                  if (p.name && adminNames.includes(p.name.trim().toLowerCase())) {
-                    p.name = pEmail ? pEmail.split('@')[0] : 'Customer';
-                  }
                   modified = true;
                 }
                 // Strip synthetic internal emails
@@ -495,13 +487,12 @@ export function purgeLegacyUnscopedStorage(): void {
                 localStorage.setItem(key, JSON.stringify(p));
               }
             } else if (key.startsWith('giriraj_addrs_')) {
-              // If addresses key is for non-admin, filter out admin addresses
+              // Filter out depot-phone addresses from non-admin local caches
               const addrs = JSON.parse(raw);
               if (Array.isArray(addrs)) {
                 const filtered = addrs.filter((a: any) => {
                   const p = (a.receiverPhone || a.receiver_phone || '').replace(/\D/g, '').slice(-10);
-                  const name = (a.receiverName || a.receiver_name || '').trim().toLowerCase();
-                  if (p === '8777400280' || adminNames.includes(name)) {
+                  if (p === '8777400280') {
                     return false;
                   }
                   return true;
@@ -1465,8 +1456,7 @@ export function onAuthStateChange(
          (localProf?.phone && (user.phone || userMeta.phone) && cleanPhoneAutofill(localProf.phone) === cleanPhoneAutofill(user.phone || userMeta.phone)));
       const validLocalProf = localBelongsToUser ? localProf : null;
 
-      const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-      const isUserAdmin = Boolean(user.email && ADMIN_EMAILS.includes(user.email.toLowerCase()));
+      const isUserAdmin = user.app_metadata?.role === 'admin';
 
       let rawPhone = user.phone || userMeta.phone || userMeta.contact_number || validLocalProf?.phone || '';
       let phone = cleanPhoneAutofill(rawPhone);
@@ -1739,6 +1729,7 @@ export async function fetchUserProfileFromSupabase(userId: string): Promise<User
 
       // 3. Check Supabase Auth metadata for any phone, dob, name, avatar saved directly in auth session
       let cachedAuthMeta: Record<string, any> | null = null;
+      let cachedAuthAppMeta: Record<string, any> | null = null;
       try {
         const { data: authData } = await supabase.auth.getUser();
         const authUser = authData?.user;
@@ -1750,6 +1741,7 @@ export async function fetchUserProfileFromSupabase(userId: string): Promise<User
             authMeta.linked_user_id === userId);
         if (matchesUserId && authUser) {
           cachedAuthMeta = authMeta;
+          cachedAuthAppMeta = authUser.app_metadata || null;
           const isInternalPhoneUser =
             Boolean(authUser.email?.includes('@girirajpower.internal')) ||
             (!authUser.email && Boolean(authUser.phone));
@@ -1884,22 +1876,16 @@ export async function fetchUserProfileFromSupabase(userId: string): Promise<User
         cloudEmail = '';
       }
 
-      const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-      const isThisUserAdmin = Boolean(cloudEmail && ADMIN_EMAILS.includes(cloudEmail.toLowerCase()));
-      const adminNames = ['md hassan', 'md. hassan', 'hassan', 'mdhassan'];
+      const isThisUserAdmin = cachedAuthAppMeta?.role === 'admin';
 
       let hadCorruptedAdminPhone = false;
-      let hadCorruptedAdminName = false;
+      const hadCorruptedAdminName = false;
 
       if (!isThisUserAdmin) {
         if (cloudPhone === '8777400280' || cloudPhone === '+918777400280' || cloudPhone.endsWith('8777400280')) {
-          console.warn('Purging leaked admin phone from non-admin user:', cloudEmail);
+          console.warn('Purging leaked depot phone from non-admin user:', cloudEmail);
           cloudPhone = '';
           hadCorruptedAdminPhone = true;
-        }
-        if (cloudName && adminNames.includes(cloudName.trim().toLowerCase())) {
-          hadCorruptedAdminName = true;
-          cloudName = cachedAuthMeta?.full_name || cachedAuthMeta?.name || (cloudEmail ? cloudEmail.split('@')[0] : 'Customer');
         }
         if (cachedAuthMeta && (cachedAuthMeta.avatar_url || cachedAuthMeta.picture)) {
           cloudAvatar = cachedAuthMeta.avatar_url || cachedAuthMeta.picture;
@@ -3642,9 +3628,8 @@ export function getStoredAddresses(userScopeOverride?: string): SavedAddress[] {
     // 3. Fallback strictly to this specific user's known linked scope (never loop across other users)
     if (collected.length === 0 && scope) {
       try {
-        const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
         const cachedProf = getSavedUserProfile(scope);
-        const isUserAdmin = Boolean(cachedProf?.email && ADMIN_EMAILS.includes(cachedProf.email.toLowerCase()));
+        const isUserAdmin = cachedProf?.role === 'admin';
 
         if (scope.startsWith('uid_')) {
           if (cachedProf?.phone) {
@@ -3671,8 +3656,7 @@ export function getStoredAddresses(userScopeOverride?: string): SavedAddress[] {
 
     // Filter out any leaked admin addresses for non-admin profiles
     const cachedProf = getSavedUserProfile(scope);
-    const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-    const isUserAdmin = Boolean(cachedProf?.email && ADMIN_EMAILS.includes(cachedProf.email.toLowerCase()));
+    const isUserAdmin = cachedProf?.role === 'admin';
 
     const filteredCollected = isUserAdmin
       ? collected
@@ -3717,9 +3701,7 @@ export async function fetchUserAddresses(): Promise<SavedAddress[]> {
     const userEmail = authUser?.email || savedProf?.email || '';
     const userId = authUser?.id || savedProf?.id || '';
 
-    const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-    const isUserAdmin = Boolean(userEmail && ADMIN_EMAILS.includes(userEmail.toLowerCase()));
-    const adminNames = ['md hassan', 'md. hassan', 'hassan', 'mdhassan'];
+    const isUserAdmin = authUser?.app_metadata?.role === 'admin' || savedProf?.role === 'admin';
 
     const collectedMap = new Map<string, SavedAddress>();
 

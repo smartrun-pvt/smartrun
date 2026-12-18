@@ -614,8 +614,7 @@ export default function App() {
           Boolean(user.email?.includes('@girirajpower.internal')) ||
           (!user.email && Boolean(user.phone));
 
-        const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-        const isUserAdmin = Boolean(user.email && ADMIN_EMAILS.includes(user.email.toLowerCase()));
+        const isUserAdmin = user.app_metadata?.role === 'admin';
 
         const local = getSavedUserProfile(scope || undefined);
         const localBelongsToUser =
@@ -808,9 +807,7 @@ export default function App() {
           Boolean(user.email?.includes('@girirajpower.internal')) ||
           (!user.email && Boolean(user.phone));
 
-        const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-        const isUserAdmin = Boolean(user.email && ADMIN_EMAILS.includes(user.email.toLowerCase()));
-        const adminNames = ['md hassan', 'md. hassan', 'hassan', 'mdhassan'];
+        const isUserAdmin = user.app_metadata?.role === 'admin';
 
         const local = getSavedUserProfile(scope || undefined);
         const localBelongsToUser =
@@ -1861,20 +1858,13 @@ export default function App() {
     // Sync stored FCM push token to Supabase for newly authenticated user
     syncStoredPushTokenToSupabase(effectiveUserId || authId);
 
-    const ADMIN_EMAILS = ['gauravgiri123344@gmail.com', 'mdhassan1738@gmail.com'];
-    const isUserAdmin = Boolean(
-      (resolvedCleanEmail && ADMIN_EMAILS.includes(resolvedCleanEmail.toLowerCase())) ||
-      finalPhone === '8777400280' ||
-      finalPhone.endsWith('8777400280')
-    );
-
     // Synchronize session to Cloud Run backend (mints secure httpOnly cookie and Bearer session token)
     syncServerSession({
       id: authId,
       phone: finalPhone || undefined,
       email: resolvedCleanEmail || undefined,
       name: finalName || 'Customer',
-      role: isUserAdmin ? 'admin' : 'customer'
+      role: 'customer'
     }).catch(() => {});
 
     // Dispatch real-time security alert email whenever an existing customer signs in (with email or phone account)
