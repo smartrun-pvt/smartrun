@@ -890,14 +890,6 @@ export const HomePage = React.memo(({
             ROW 2: PRODUCTS CATEGORY (Compact Grid - 6 Per Row, Centered Last Row)
             ===================================================================== */}
         <section id="row-2-categories" className="pt-0 space-y-3 sm:space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 px-0.5">
-            <h1 className="text-base sm:text-xl font-black text-slate-900 tracking-tight">
-              Electrical &amp; Construction Materials Delivery in Kolkata &amp; Howrah
-            </h1>
-            <p className="text-[11px] sm:text-xs font-medium text-slate-500">
-              Genuine OEM brands · GST invoice · Express Kasba depot dispatch
-            </p>
-          </div>
           {/* 6-Column Category Grid - Compact & Centered */}
           <div className="flex flex-wrap justify-center gap-2 sm:gap-3">
             {REFERENCE_CATEGORIES.map((cat) => {

@@ -424,21 +424,6 @@ export const ElectricalListingPage = React.memo(({
             : undefined
         }
       />
-      {/* PAGE HEADING & ACTIVE FILTER TAGS ROW */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-3 pb-1 flex flex-col gap-1.5">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h1 className="text-base sm:text-xl font-black text-slate-900 tracking-tight">
-            {searchQuery
-              ? `Electrical Search: "${searchQuery}"`
-              : filters.subcategories.length === 1
-              ? `${filters.subcategories[0]} Online in Kolkata`
-              : 'Electrical Materials & House Wiring Supplies in Kolkata'}
-          </h1>
-          <span className="text-[11px] sm:text-xs font-medium text-slate-500">
-            Polycab · RR Kabel · Havells · Schneider · Finolex · Anchor
-          </span>
-        </div>
-      </div>
       <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-1 pb-2 mb-2 flex items-center justify-between gap-2 overflow-x-auto scrollbar-none">
         {hasActiveFilters ? (
           <div className="flex items-center gap-1.5 flex-nowrap overflow-x-auto scrollbar-none py-1">
