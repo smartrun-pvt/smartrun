@@ -209,8 +209,8 @@ test('extractLinkedUserIdFromIndexDoc reads snake_case user_id (Firestore syncUs
     'd58bb432-2e53-4e58-8d8c-488962b8fc61'
   );
   assert.equal(
-    extractLinkedUserIdFromIndexDoc({ userId: 'uid_9798881368' }),
-    'uid_9798881368'
+    extractLinkedUserIdFromIndexDoc({ userId: 'uid_9876543210' }),
+    'uid_9876543210'
   );
   assert.equal(extractLinkedUserIdFromIndexDoc(null), '');
   assert.equal(extractLinkedUserIdFromIndexDoc({ user_id: '   ' }), '');

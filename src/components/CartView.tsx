@@ -329,7 +329,7 @@ export const CartView = ({
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [stockWarning, setStockWarning] = useState<string | null>(null);
 
-  // Synchronize address updates if effectiveAddress or userProfile prop changes
+  // Synchronize address updates if effectiveAddress, userProfile, or userPhone prop changes
   useEffect(() => {
     if (effectiveAddress) {
       if (effectiveAddress.receiverName) setCustomerName(effectiveAddress.receiverName);
@@ -337,12 +337,33 @@ export const CartView = ({
       const full = [effectiveAddress.houseFlat, effectiveAddress.houseName, effectiveAddress.buildingRoad].filter(Boolean).join(', ');
       if (full) setAddress(full);
       if (effectiveAddress.landmark) setLandmark(effectiveAddress.landmark);
-    } else if (userProfile) {
-      if (userProfile.name && !customerName) setCustomerName(userProfile.name);
-      if (userProfile.phone && !phone) setPhone(userProfile.phone);
+    }
+    if (userProfile) {
+      if (userProfile.name && userProfile.name.toLowerCase() !== 'customer' && !effectiveAddress?.receiverName && !customerName) {
+        setCustomerName(userProfile.name);
+      }
+      if (userProfile.phone && !effectiveAddress?.receiverPhone && !phone) {
+        setPhone(userProfile.phone);
+      }
       if (userProfile.email && !email) setEmail(userProfile.email);
     }
-  }, [effectiveAddress, userProfile]);
+    if (userPhone && !effectiveAddress?.receiverPhone && !phone) {
+      setPhone(userPhone);
+    }
+  }, [effectiveAddress, userProfile, userPhone]);
+
+  const resolvedContactName = (
+    customerName ||
+    effectiveAddress?.receiverName ||
+    (userProfile?.name && userProfile.name.toLowerCase() !== 'customer' ? userProfile.name : '')
+  ).trim();
+  const resolvedContactPhone = (
+    phone ||
+    effectiveAddress?.receiverPhone ||
+    userProfile?.phone ||
+    userPhone ||
+    ''
+  ).trim();
 
   // Load Saved for Later items
   useEffect(() => {
@@ -508,6 +529,13 @@ export const CartView = ({
       return;
     }
 
+    // 4. Gated: Ensure user has entered a mobile contact number before checkout
+    if (!resolvedContactPhone) {
+      hapticWarning();
+      setIsEditingContactModal(true);
+      return;
+    }
+
     setSingleCheckoutItem(item);
     setCheckoutMode('single');
     setPaymentMethod('cash'); // Default to cash
@@ -544,6 +572,13 @@ export const CartView = ({
     if (!hasAddress) {
       hapticError();
       setShowAddressRequiredModal(true);
+      return;
+    }
+
+    // 4. Gated: Ensure user has entered a mobile contact number before checkout
+    if (!resolvedContactPhone) {
+      hapticWarning();
+      setIsEditingContactModal(true);
       return;
     }
 
@@ -1489,7 +1524,17 @@ export const CartView = ({
               </div>
               <div className="min-w-0">
                 <span className="text-xs sm:text-sm font-bold text-slate-900 truncate block">
-                  {customerName || userProfile?.name || 'Md Noor Hassan'}, {phone || userPhone || '+91-9798881368'}
+                  {resolvedContactName && resolvedContactPhone ? (
+                    `${resolvedContactName}, ${resolvedContactPhone}`
+                  ) : resolvedContactName ? (
+                    <>
+                      {resolvedContactName}, <span className="text-amber-700 font-semibold">Add mobile number</span>
+                    </>
+                  ) : resolvedContactPhone ? (
+                    resolvedContactPhone
+                  ) : (
+                    <span className="text-amber-700 font-semibold">Add contact name &amp; mobile number</span>
+                  )}
                 </span>
               </div>
             </div>
