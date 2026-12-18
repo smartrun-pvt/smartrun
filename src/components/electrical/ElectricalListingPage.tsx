@@ -33,6 +33,7 @@ import { NEUTRAL_PRODUCT_PLACEHOLDER } from '../../data/productColorImages';
 import { hapticLight, hapticSelection } from '../../utils/haptics';
 import { getFlattenedSpecifications } from '../../utils/productSpecifications';
 import { getPaginationPages } from '../../utils/paginationHelper';
+import { CatalogGridSkeleton } from '../PageSkeletons';
 import { SEOHead } from '../SEOHead';
 
 interface ElectricalListingPageProps {
@@ -491,10 +492,7 @@ export const ElectricalListingPage = React.memo(({
       {/* 4. PRODUCT CATALOG GRID (Borderless, 4 products in one row, reduced height) */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6">
         {loading ? (
-          <div className="py-24 text-center">
-            <RefreshCw className="w-8 h-8 text-amber-500 animate-spin mx-auto mb-3" />
-            <p className="text-sm font-bold text-slate-600">Loading electrical catalog...</p>
-          </div>
+          <CatalogGridSkeleton count={8} label="Loading electrical catalog" />
         ) : paginatedProducts.length === 0 ? (
           <div className="py-20 text-center space-y-4 max-w-md mx-auto">
             <div className="w-14 h-14 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">

@@ -23,6 +23,7 @@ import { hapticLight, hapticSelection } from '../utils/haptics';
 import { getFlattenedSpecifications } from '../utils/productSpecifications';
 import { getPaginationPages } from '../utils/paginationHelper';
 import { SEOHead } from './SEOHead';
+import { CatalogGridSkeleton } from './PageSkeletons';
 
 interface ConstructionPageProps {
   onAddToCart: (product: Product) => void;
@@ -682,10 +683,7 @@ export const ConstructionPage = React.memo(({
       {/* 2. PRODUCT CATALOG LOCATION */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6">
         {loading ? (
-          <div className="py-24 text-center">
-            <RefreshCw className="w-8 h-8 text-amber-500 animate-spin mx-auto mb-3" />
-            <p className="text-sm font-bold text-slate-600">Loading construction catalog...</p>
-          </div>
+          <CatalogGridSkeleton count={8} label="Loading construction catalog" />
         ) : !hasBackendProducts ? (
           /* =========================================================================
              EMPTY CONSTRUCTION CATALOG STATE (Strictly when zero construction products exist)

@@ -31,6 +31,7 @@ import { PullToRefresh } from './PullToRefresh';
 import { isElectricalProduct, isConstructionProduct } from '../utils/categoryHelper';
 import { SEOHead } from './SEOHead';
 import { Footer } from './Footer';
+import { HomeSectionsSkeleton } from './PageSkeletons';
 
 export interface HomePageProps {
   onAddToCart: (product: Product) => void;
@@ -620,7 +621,7 @@ export const HomePage = React.memo(({
 }: HomePageProps) => {
   const navigate = useNavigate();
   const [dbProducts, setDbProducts] = useState<Product[]>([]);
-  const [isLoadingProducts, setIsLoadingProducts] = useState(false);
+  const [isLoadingProducts, setIsLoadingProducts] = useState(() => !(products && products.length > 0));
   const electricalScrollRef = useRef<HTMLDivElement>(null);
   const constructionScrollRef = useRef<HTMLDivElement>(null);
 
@@ -941,6 +942,11 @@ export const HomePage = React.memo(({
             })}
           </div>
         </section>
+
+        {/* =====================================================================
+            ROW 3-4 LOADING SKELETON (Matches real grid & horizontal scroll rows)
+            ===================================================================== */}
+        {isLoadingProducts && liveProducts.length === 0 && <HomeSectionsSkeleton />}
 
         {/* =====================================================================
             ROW 3: RESTOCKED ITEMS (Refilled after out of stock - From Backend Database)

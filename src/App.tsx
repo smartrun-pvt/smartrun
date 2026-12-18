@@ -17,6 +17,7 @@ import { HomePage } from './components/HomePage';
 import { FloatingBottomNav } from './components/FloatingBottomNav';
 import { FloatingLiveOrderButton, isProfileOrSubpage } from './components/orders/FloatingLiveOrderButton';
 import { SEOHead } from './components/SEOHead';
+import { HomePageRouteSkeleton, CatalogRouteSkeleton } from './components/PageSkeletons';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { registerRoutePrefetchers, scheduleIdlePrefetch } from './utils/routePrefetch';
 import { shouldRedirectGuestMenuToProfile } from './utils/guestMenuPolicy';
@@ -2041,7 +2042,19 @@ export default function App() {
 
       {/* Main App Content View with Routes */}
       <main key={location.pathname} className="flex-1 animate-page-enter">
-        <Suspense fallback={<div className="min-h-screen bg-white" aria-busy="true" />}>
+        <Suspense
+          fallback={
+            location.pathname === '/' ? (
+              <HomePageRouteSkeleton />
+            ) : location.pathname === '/electrical' ? (
+              <CatalogRouteSkeleton label="Loading electrical catalog" />
+            ) : location.pathname === '/construction' ? (
+              <CatalogRouteSkeleton label="Loading construction catalog" />
+            ) : (
+              <div className="min-h-screen bg-white" aria-busy="true" />
+            )
+          }
+        >
           <Routes>
           {/* FLIPKART-STYLE ELECTRICAL LISTING PAGE */}
           <Route
