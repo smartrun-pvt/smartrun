@@ -1,4 +1,4 @@
-# Giriraj Power - Quick Commerce & Live Tracking Platform
+# SmartRun - Quick Commerce & Live Tracking Platform
 
 An express delivery platform for electricals, wires, inverters, and switchgear in Kolkata, featuring 60-minute dispatch from the central Kasba warehouse.
 
