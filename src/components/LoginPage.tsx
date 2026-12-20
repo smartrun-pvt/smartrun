@@ -2011,7 +2011,7 @@ export const LoginPage = ({ onAuthSuccess }: LoginPageProps) => {
               navigate('/', { replace: true });
             }
           }}
-          className="group w-11 h-11 rounded-full login-liquid-glass-btn text-slate-900 hover:text-black transition-[transform,background,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] cursor-pointer flex items-center justify-center hover:scale-[1.06] active:scale-[0.92] touch-manipulation will-change-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/40"
+          className="group w-11 h-11 bg-transparent border-0 shadow-none text-slate-900 hover:text-black transition-[transform,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] cursor-pointer flex items-center justify-center hover:scale-[1.06] active:scale-[0.92] touch-manipulation will-change-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/40"
           title={authStep !== 'primary' ? 'Back' : 'Back to Store'}
         >
           <ChevronLeft className="relative z-10 w-6 h-6 stroke-[2.6] -translate-x-[1px] transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:-translate-x-[2.5px]" />
