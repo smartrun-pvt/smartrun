@@ -3030,6 +3030,8 @@ export async function createFirestoreOrder(order: Order): Promise<Order> {
 
   // 1. Submit through the Idempotent & Validated Server Pipeline (verifies pricing, writes order + items, and decrements stock server-side)
   let serverPersistedOrder = false;
+  let apiRes: Response;
+  let data: any = {};
   try {
     const idempotencyKey = `idemp_${order.id}_${order.totalAmount}`;
     const orderHeaders: Record<string, string> = {
@@ -3046,7 +3048,7 @@ export async function createFirestoreOrder(order: Order): Promise<Order> {
       // Proceed without auth header if session lookup fails
     }
 
-    const apiRes = await fetch(`${API_BASE_URL}/api/order`, {
+    apiRes = await fetch(`${API_BASE_URL}/api/order`, {
       method: 'POST',
       headers: orderHeaders,
       body: JSON.stringify({
@@ -3056,22 +3058,28 @@ export async function createFirestoreOrder(order: Order): Promise<Order> {
         idempotencyKey
       })
     });
-    const data = await apiRes.json().catch(() => ({}));
-    if (apiRes.ok && data?.success) {
-      serverPersistedOrder = true;
-    } else if (apiRes.status === 409 || data?.code === 'INSUFFICIENT_STOCK') {
-      throw new Error(data?.message || 'One or more items in your cart are out of stock.');
-    }
+    data = await apiRes.json().catch(() => ({}));
   } catch (apiErr: any) {
-    if (
-      apiErr?.message &&
-      (apiErr.message.toLowerCase().includes('stock') ||
-        apiErr.message.toLowerCase().includes('conflict'))
-    ) {
-      throw apiErr;
-    }
-    console.warn('Backend /api/order pipeline notice (direct client sync active):', apiErr);
+    throw new Error(
+      apiErr?.message || 'We could not place your order. Please try again.'
+    );
   }
+
+  const returnedOrderId =
+    (typeof data?.orderId === 'string' && data.orderId.trim()) ||
+    (typeof data?.order?.id === 'string' && data.order.id.trim()) ||
+    '';
+
+  if (!apiRes.ok || data?.success !== true || !returnedOrderId) {
+    throw new Error(
+      data?.message || 'We could not place your order. Please try again.'
+    );
+  }
+
+  serverPersistedOrder = true;
+  order.id = returnedOrderId;
+  order.orderId = returnedOrderId;
+  order.order_id = returnedOrderId;
 
   if (scope) {
     activeUserScope = scope;

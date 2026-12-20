@@ -2152,7 +2152,11 @@ export default function App() {
                 onOpenAuth={() => navigate(buildLoginRedirectUrl('/cart'))}
                 onAddToCart={handleAddToCart}
                 onOrderPlaced={(newOrder) => {
-                  navigate('/orders');
+                  const confirmedId =
+                    newOrder?.id || newOrder?.orderId || newOrder?.order_id;
+                  if (confirmedId) {
+                    navigate('/orders');
+                  }
                 }}
                 onContinueShopping={() => navigate('/electrical')}
               />

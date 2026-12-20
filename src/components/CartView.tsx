@@ -46,6 +46,7 @@ import { INDIAN_STANDARD_WIRE_COLORS, PIPE_COLOR_OPTIONS, getProductColorOptions
 import { isKolkataServiceable } from '../data/kolkataAreas';
 import { NEUTRAL_PRODUCT_PLACEHOLDER } from '../data/productColorImages';
 import { trackBeginCheckout, trackPurchase } from '../utils/analytics';
+import { showToast } from '../utils/toast';
 import { SEOHead } from './SEOHead';
 import {
   hapticLight,
@@ -653,8 +654,16 @@ export const CartView = ({
     try {
       setIsSubmitting(true);
 
-      // Step 1: Insert order and order_items into Supabase
+      // Step 1: Insert order and order_items via validated server API
       const created = await createFirestoreOrder(orderToCreate);
+      const confirmedOrderId =
+        (typeof created?.id === 'string' && created.id.trim()) ||
+        (typeof created?.orderId === 'string' && created.orderId.trim()) ||
+        (typeof created?.order_id === 'string' && created.order_id.trim()) ||
+        '';
+      if (!confirmedOrderId) {
+        throw new Error('We could not place your order. Please try again.');
+      }
 
       // Step 3: Only after successful insertion of both order & all order_items, clear cart
       if (checkoutMode === 'all') {
@@ -696,9 +705,11 @@ export const CartView = ({
       setIsCheckoutOpen(false);
       onOrderPlaced(created);
     } catch (err: any) {
+      const errorMessage = err?.message || 'We could not place your order. Please try again.';
       hapticError();
-      console.error('Failed to place order:', err);
-      setCheckoutError(err?.message || 'An error occurred while placing your order. Please try again.');
+      console.error('Failed to place order:', errorMessage);
+      setCheckoutError(errorMessage);
+      showToast(errorMessage, 'error', 5000);
     } finally {
       setIsSubmitting(false);
     }

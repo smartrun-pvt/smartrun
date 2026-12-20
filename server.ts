@@ -1756,11 +1756,24 @@ async function backfillAllUsersToFirebaseFirestore(): Promise<{ success: boolean
     }
 
     // 2. Sync from orders table (to capture any customer phone numbers & names from historic orders)
-    const { data: orders, error: oErr } = await sb
+    let { data: orders, error: oErr } = await sb
       .from("orders")
       .select("user_id, phone, customer_name, customer_email, recipient_name, recipient_email, recipient_phone, address, address_line1")
       .order("created_at", { ascending: false })
       .limit(200);
+
+    if (
+      oErr &&
+      (oErr.code === "42703" || String(oErr.message || "").toLowerCase().includes("created_at"))
+    ) {
+      const fallbackRes = await sb
+        .from("orders")
+        .select("user_id, phone, customer_name, customer_email, recipient_name, recipient_email, recipient_phone, address, address_line1")
+        .order("placed_at", { ascending: false })
+        .limit(200);
+      orders = fallbackRes.data;
+      oErr = fallbackRes.error;
+    }
 
     if (!oErr && Array.isArray(orders)) {
       for (const order of orders) {
@@ -4445,18 +4458,65 @@ async function startServer() {
                 }
                 isExistingSameUserOrder = true;
               } else {
-                console.warn("[Server /api/order DB Insert Notice]:", insertError.message || insertError);
+                const errCode = insertError.code ? String(insertError.code) : "UNKNOWN";
+                const errMessage = insertError.message ? String(insertError.message) : "Database insert failed";
+                console.error("[Server /api/order DB Insert Failed]:", {
+                  code: errCode,
+                  message: errMessage
+                });
+                writeAuditLog(req, {
+                  actorType: "customer",
+                  actorId: authenticatedUserId,
+                  action: "order.create_failed",
+                  entityType: "order",
+                  entityId: String(orderDbId),
+                  outcome: "failure",
+                  severity: "error",
+                  metadata: {
+                    errorCode: errCode,
+                    errorMessage: errMessage
+                  }
+                });
+                return res.status(500).json({
+                  success: false,
+                  code: "ORDER_SAVE_FAILED",
+                  message: "We could not place your order. Please try again."
+                });
               }
             } else {
               orderRowInserted = true;
             }
-          } catch (dbErr) {
-            console.warn("[Server /api/order DB Insert Notice]:", dbErr);
+          } catch (dbErr: any) {
+            const errCode = dbErr?.code ? String(dbErr.code) : "UNKNOWN";
+            const errMessage = dbErr?.message ? String(dbErr.message) : "Database insert exception";
+            console.error("[Server /api/order DB Insert Exception]:", {
+              code: errCode,
+              message: errMessage
+            });
+            writeAuditLog(req, {
+              actorType: "customer",
+              actorId: authenticatedUserId,
+              action: "order.create_failed",
+              entityType: "order",
+              entityId: String(orderDbId),
+              outcome: "failure",
+              severity: "error",
+              metadata: {
+                errorCode: errCode,
+                errorMessage: errMessage
+              }
+            });
+            return res.status(500).json({
+              success: false,
+              code: "ORDER_SAVE_FAILED",
+              message: "We could not place your order. Please try again."
+            });
           }
 
           // 3.3 Write order_items rows and decrement stock server-side with (order_id, product_id) idempotency
           if (!isExistingSameUserOrder && orderRowInserted) {
             if (formattedServerItems.length > 0) {
+              let oiFailure: { code: string; message: string } | null = null;
               try {
                 const orderItemsRows = formattedServerItems.map((item) => ({
                   id: crypto.randomUUID(),
@@ -4471,10 +4531,51 @@ async function startServer() {
                 }));
                 const { error: oiError } = await sb.from("order_items").insert(orderItemsRows);
                 if (oiError) {
-                  console.warn("[Server /api/order order_items Insert Notice]:", oiError.message || oiError);
+                  oiFailure = {
+                    code: oiError.code ? String(oiError.code) : "UNKNOWN",
+                    message: oiError.message ? String(oiError.message) : "order_items insert failed"
+                  };
                 }
-              } catch (oiErr) {
-                console.warn("[Server /api/order order_items Insert Notice]:", oiErr);
+              } catch (oiErr: any) {
+                oiFailure = {
+                  code: oiErr?.code ? String(oiErr.code) : "UNKNOWN",
+                  message: oiErr?.message ? String(oiErr.message) : "order_items insert exception"
+                };
+              }
+
+              if (oiFailure) {
+                console.error("[Server /api/order order_items Insert Failed]:", {
+                  code: oiFailure.code,
+                  message: oiFailure.message
+                });
+                try {
+                  await sb.from("order_items").delete().eq("order_id", orderDbId);
+                  await sb.from("orders").delete().eq("id", orderDbId);
+                } catch (cleanupErr: any) {
+                  console.error("[Server /api/order Order Items Rollback Failed]:", {
+                    code: cleanupErr?.code ? String(cleanupErr.code) : "UNKNOWN",
+                    message: cleanupErr?.message ? String(cleanupErr.message) : "Rollback failed"
+                  });
+                }
+                writeAuditLog(req, {
+                  actorType: "customer",
+                  actorId: authenticatedUserId,
+                  action: "order.create_failed",
+                  entityType: "order",
+                  entityId: String(orderDbId),
+                  outcome: "failure",
+                  severity: "error",
+                  metadata: {
+                    stage: "order_items",
+                    errorCode: oiFailure.code,
+                    errorMessage: oiFailure.message
+                  }
+                });
+                return res.status(500).json({
+                  success: false,
+                  code: "ORDER_SAVE_FAILED",
+                  message: "We could not place your order. Please try again."
+                });
               }
             }
 
@@ -6515,16 +6616,31 @@ async function startServer() {
       const sb = getServerSupabase();
       if (sb) {
         try {
-          let query = sb.from("orders").select("id, status, total_amount, created_at");
-          if (userId) {
-            query = query.eq("user_id", userId);
-          } else if (cleanPhone) {
-            query = query.or(`phone.eq.${cleanPhone},phone.eq.+91${cleanPhone},recipient_phone.eq.${cleanPhone},recipient_phone.eq.+91${cleanPhone}`);
-          } else if (email) {
-            query = query.ilike("customer_email", `%${email.trim().toLowerCase()}%`);
-          }
+          const applyOwnerFilter = (q: any) => {
+            if (userId) {
+              return q.eq("user_id", userId);
+            } else if (cleanPhone) {
+              return q.or(`phone.eq.${cleanPhone},phone.eq.+91${cleanPhone},recipient_phone.eq.${cleanPhone},recipient_phone.eq.+91${cleanPhone}`);
+            } else if (email) {
+              return q.ilike("customer_email", `%${email.trim().toLowerCase()}%`);
+            }
+            return q;
+          };
 
-          const { data: userOrders } = await query;
+          let { data: userOrders, error: userOrdersErr } = (await applyOwnerFilter(
+            sb.from("orders").select("id, status, total_amount, created_at")
+          )) as { data: any[] | null; error: any };
+
+          if (
+            userOrdersErr &&
+            (userOrdersErr.code === "42703" || String(userOrdersErr.message || "").toLowerCase().includes("created_at"))
+          ) {
+            const fallbackRes = (await applyOwnerFilter(
+              sb.from("orders").select("id, status, total_amount, placed_at")
+            )) as { data: any[] | null; error: any };
+            userOrders = fallbackRes.data;
+            userOrdersErr = fallbackRes.error;
+          }
           if (Array.isArray(userOrders)) {
             const activeStatuses = ["pending", "accepted", "packing", "out_for_delivery", "shipped", "near_destination", "in_transit", "processing"];
             const activeOrders = userOrders.filter((o: any) => activeStatuses.includes(String(o.status || "").toLowerCase()));
